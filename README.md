@@ -141,8 +141,7 @@ If the app crashes, the **last line** of the log file indicates the stage it rea
 FFmpeg track opening, thread creation, audio, first frame, etc.).
 
 
-https://www.star-history.com/?repos=xxlplay37%2FRed3D&type=date&legend=top-left
-
+<a href="https://www.star-history.com/?repos=xxlplay37%2FRed3D&type=date&legend=top-left">
 
 ## Source used
 
