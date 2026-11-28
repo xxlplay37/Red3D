@@ -141,8 +141,6 @@ If the app crashes, the **last line** of the log file indicates the stage it rea
 FFmpeg track opening, thread creation, audio, first frame, etc.).
 
 
-<a href="https://www.star-history.com/?repos=xxlplay37%2FRed3D&type=date&legend=top-left">
-
 ## Source used
 
 FourthTube : https://github.com/erievs/FourthTube
@@ -152,3 +150,13 @@ Logo: https://www.flaticon.com/free-icon/reddit_2504934
 Logo convertion :DavidLaurent007(https://github.com/DavidLaurent007)
 
 Creating the .gitignore file : KaliLugu
+
+## Star History
+
+<a href="https://www.star-history.com/#xxlplay37/Red3D&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=xxlplay37/Red3D&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=xxlplay37/Red3D&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=xxlplay37/Red3D&type=Date" />
+  </picture>
+</a>
