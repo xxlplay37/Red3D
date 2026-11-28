@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    name: Unit tests (${{ matrix.cc }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run tests
+        run: make -C tests test CC=${{ matrix.cc }}
+
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint shell scripts
+        run: shellcheck build.sh tools/build_ffmpeg.sh
+
+  build-3ds:
+    name: Build 3DS (.cia / .3dsx)
+    runs-on: ubuntu-latest
+    needs: [unit-tests]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore toolchain cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/reddit3ds/rootfs
+            ~/.cache/reddit3ds/bin
+            ~/.cache/reddit3ds/ffmpeg
+          key: reddit3ds-${{ runner.os }}-${{ hashFiles('build.sh', 'tools/build_ffmpeg.sh') }}
+          restore-keys: |
+            reddit3ds-${{ runner.os }}-
+      - name: Build
+        run: bash build.sh
+      - name: Check outputs
+        run: |
+          test -s Red3DS.cia
+          test -s Red3DS.3dsx
+          ls -l Red3DS.cia Red3DS.3dsx
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Red3DS-${{ github.sha }}
+          path: |
+            Red3DS.cia
+            Red3DS.3dsx
+          if-no-files-found: error
