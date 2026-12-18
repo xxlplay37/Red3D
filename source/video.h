@@ -13,6 +13,12 @@ typedef enum { VS_IDLE, VS_LOADING, VS_PLAYING, VS_PAUSED, VS_ENDED, VS_ERROR } 
 /* max_p : qualité maximale (plus petit côté en pixels, ex. 360) */
 /* preload : la lecture ne démarre qu'une fois la vidéo (et le son) entièrement téléchargés */
 bool video_open(const char *video_id, int max_p, bool preload);
+/* Clip d'un commentaire (GIF, ou MP4 court comme Giphy) : en boucle, sans son */
+bool video_open_clip(const char *url, bool gif);
+/* Un clip est ouvert (et pas une vidéo Reddit) */
+bool video_is_clip(void);
+/* URL du clip ouvert ("" sinon) */
+const char *video_clip_url(void);
 void video_close(void);
 /* À appeler à chaque frame, juste après C3D_FrameBegin (envoie la dernière image au GPU). */
 void video_frame(void);

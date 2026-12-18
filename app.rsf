@@ -170,7 +170,7 @@ AccessControlInfo:
    - ac:u
    - am:net
    - boss:U
-   - cam:u
+   - mcu::HWC
    - cecd:u
    - cfg:nor
    - cfg:u
@@ -187,7 +187,7 @@ AccessControlInfo:
    - ir:USER
    - mic:u
    - ndm:u
-   - news:u
+   - pm:app
    - nwm::EXT
    - nwm::UDS
    - ptm:sysm

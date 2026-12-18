@@ -27,11 +27,38 @@ extern Theme g_th;
 enum { TH_DARK, TH_LIGHT, TH_BLACK, TH_NAVY,
        TH_3DS, TH_3DS_RED, TH_3DS_AQUA, TH_3DS_PINK, TH_3DS_PURPLE, TH_3DS_GREEN, TH_3DS_WHITE, TH_3DS_BLACK,
        TH_3DS_SET, TH_AERO, TH_AERO_DARK, TH_GB, TH_TERM, THEMES };
+/* Accessibilité, appliquée après ui_set_theme() */
+enum { CVD_NONE, CVD_PROTAN, CVD_DEUTAN, CVD_TRITAN, CVD_GRAY, CVD_MODES };
+void ui_apply_a11y(int cvd, bool high_contrast, bool reduce_motion);
+bool ui_reduce_motion(void);
+u32  ui_depth_color(int depth, int cvd);
+/* Correction de couleur du mode daltonien (aussi appliquée aux images décodées) */
+bool ui_cvd_active(void);
+void ui_cvd_pixel(u8 *r, u8 *g, u8 *b);
 /* Clé du thème dans config.ini */
 const char *ui_theme_key(int t);
 void ui_set_theme(int t);
 /* Nom du thème (fr = 1 : français) */
 const char *ui_theme_name(int t, int fr);
+
+/* Thèmes personnalisés : fichiers <nom>.ini du dossier UI_THEME_DIR, numérotés après les thèmes intégrés
+ * (THEMES .. ui_theme_count()-1). Clé dans config.ini : "file:<nom>". */
+#define UI_THEME_DIR "sdmc:/3ds/reddit3ds/themes"
+#define UI_FONT_DIR  "sdmc:/3ds/reddit3ds/polices"
+void ui_themes_scan(void);
+int  ui_theme_count(void);
+const char *ui_custom_theme_name(int i);
+int  ui_theme_find(const char *key);          /* -1 si inconnu */
+const char *ui_theme_key_ex(int t);           /* comme ui_theme_key, thèmes personnalisés compris */
+bool ui_theme_export(const char *name);       /* thème courant -> UI_THEME_DIR/<name>.ini (modifiable) */
+const char *ui_theme_font(void);              /* police demandée par le thème ("" : système) */
+/* Polices : 0 = système, puis intégrées (romfs:/polices), puis .bcfnt de UI_FONT_DIR */
+void ui_fonts_scan(void);
+int  ui_font_count(void);
+const char *ui_font_key(int i);
+const char *ui_font_name(int i);
+int  ui_font_find(const char *key);           /* -1 si absente */
+bool ui_set_font(const char *key);            /* "" ou "system" : police du système ; faux si fichier illisible */
 
 #define COL_BG      (g_th.bg)
 #define COL_BAR     (g_th.bar)
@@ -65,6 +92,10 @@ void  ui_init(void);
 void  ui_exit(void);
 void  ui_set_text_scale(float m);
 void  ui_frame_begin(void); /* à appeler après C3D_FrameBegin */
+/* Relief : œil courant (-1 gauche, +1 droit, 0 aucun), décalage max en px, plans du fond et des notifications */
+void  ui_stereo_set(float eye, float px, float bg_depth, float toast_depth, float sel_depth);
+/* Plan des éléments dessinés ensuite (0 = écran, > 0 en avant, < 0 en retrait) */
+void  ui_layer(float depth);
 /* Efface l'écran (fond du thème, rayures éventuelles) et commence à y dessiner */
 void  ui_screen_begin(C3D_RenderTarget *t, float w);
 /* Inversion des glyphes de boutons affichés (A<->B, X<->Y) quand les commandes sont inversées */
@@ -79,7 +110,8 @@ extern u32 g_ui_frame; /* compteur de frames (animations) */
 /* Formes */
 void  ui_rrect(float x, float y, float w, float h, float r, u32 color);
 void  ui_rrect_outline(float x, float y, float w, float h, float r, float t, u32 color, u32 inner);
-/* Carte du thème (contour, ombre, sélection selon le style) */
+/* Carte du thème (contour, ombre, sélection selon le style). Fixe aussi le plan du relief (sélection en avant) :
+ * appeler ui_layer(0) après une liste. */
 void  ui_card(float x, float y, float w, float h, float r, bool sel);
 /* Fond de barre (en-tête : edge_bottom = vrai ; barre d'outils du bas : faux) */
 void  ui_bar_bg(float x, float y, float w, float h, bool edge_bottom);
@@ -97,6 +129,8 @@ void  ui_text_center(float cx, float y, float scale, u32 color, const char *s);
 bool  ui_button(float x, float y, float w, float h, const char *label, bool primary, bool enabled);
 /* Notification temporaire */
 void  ui_toast(const char *msg);
+/* Notification affichée pendant frames images (60 = 1 s) */
+void  ui_toast_for(const char *msg, int frames);
 void  ui_draw_toast(float screen_w);
 /* Entrées tactiles du frame courant */
 void  ui_touch_update(void);

@@ -99,13 +99,16 @@ fi
 # Compilation dans un dossier Linux : gcc gère mal les chemins /mnt/c de WSL
 log "Compilation..."
 # Anciens fichiers retirés d'abord : impossible d'installer par erreur une version périmée
-rm -f "$ROOT/Red3DS.cia" "$ROOT/Red3DS.3dsx" "$ROOT/Reddit3DS.cia" "$ROOT/Reddit3DS.3dsx"
+rm -f "$ROOT/Red3DS.cia" "$ROOT/Red3DS.3dsx" "$ROOT/Reddit3DS.cia" "$ROOT/Reddit3DS.3dsx" "$ROOT/Red3D-Pass.cia"
 STAMP=$(date "+%d/%m %H:%M")
 SRC="$TC/src"
 rm -rf "$SRC" && mkdir -p "$SRC"
-cp -r Makefile app.rsf source assets romfs "$SRC/"
+cp -r Makefile app.rsf source assets romfs pass "$SRC/"
 make -C "$SRC" cia FFMPEG="$TC/ffmpeg" BUILD_STAMP="$STAMP"
 cp "$SRC/Red3DS.cia" "$SRC/Red3DS.3dsx" "$ROOT/"
+
+# Red3D Pass (pass/) : mode passage EN DÉVELOPPEMENT, plus compilé (son lancement faisait planter le pm de Luma).
+# Pour le compiler quand même : make -C "$SRC/pass" puis copier $SRC/pass/Red3D-Pass.cia.
 
 log "Terminé : $ROOT/Red3DS.cia (et Red3DS.3dsx), build du $STAMP"
 echo "Dans l'appli : SELECT (Paramètres), tout en bas, la ligne doit afficher « build $STAMP »."

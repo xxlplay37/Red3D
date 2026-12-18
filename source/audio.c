@@ -35,6 +35,7 @@ static const float SFX_GAIN = 0.55f;
 static const float MUSIC_VOL[] = { 0.25f, 0.5f, 0.75f, 1.0f };
 
 static bool s_ok, s_inited;
+static char s_loaded_pack[48] = "\x01"; /* pack de sons chargé ("\x01" : aucun) */
 static LightLock s_ff;
 
 typedef struct {
@@ -529,11 +530,10 @@ static void make_dirs(void)
 void audio_apply(void)
 {
     if (!s_ok) return;
-    static char loaded_pack[48] = "\x01"; /* rien de chargé */
     s_sfx_on = g_cfg.sfx;
-    if (strcmp(loaded_pack, g_cfg.sfx_pack)) {
+    if (strcmp(s_loaded_pack, g_cfg.sfx_pack)) {
         clips_load(g_cfg.sfx_pack);
-        snprintf(loaded_pack, sizeof(loaded_pack), "%s", g_cfg.sfx_pack);
+        snprintf(s_loaded_pack, sizeof(s_loaded_pack), "%s", g_cfg.sfx_pack);
     }
     int vi = g_cfg.music_vol;
     s_mus_vol = MUSIC_VOL[vi >= 0 && vi < 4 ? vi : 1];
@@ -564,4 +564,5 @@ void audio_exit(void)
     clips_free();
     ndspExit();
     s_ok = false;
+    s_loaded_pack[0] = '\x01'; /* audio_init() suivant : sons rechargés */
 }

@@ -7,16 +7,17 @@
  * (animations, défilement, annulation avec B) pendant les chargements.
  */
 
-typedef enum { JOB_NONE, JOB_FEED, JOB_COMMENTS, JOB_SEARCH, JOB_TRANSLATE, JOB_STATUS } JobType;
+typedef enum { JOB_NONE, JOB_FEED, JOB_COMMENTS, JOB_SEARCH, JOB_TRANSLATE, JOB_STATUS, JOB_MORE } JobType;
 
 typedef struct {
     JobType type;
     /* Entrées */
-    char sub[256], sort[16], after[32], query[96];
+    char sub[256], sort[16], after[512], query[96];
     double last_created;
     bool more;                 /* JOB_FEED : ajout à la liste existante */
     char post_id[16], post_sub[64], post_author[64];
     char tl[8];                /* JOB_TRANSLATE : langue cible */
+    char path[200];            /* JOB_MORE : lien Redlib du fil à charger */
     char **texts;              /* JOB_TRANSLATE : textes à traduire (appartiennent au job) */
     int ntexts;
     /* Sorties */

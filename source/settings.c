@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "miistudio.h"
 #include "reddit.h"
 #include "ui.h"
 
@@ -47,6 +48,15 @@ static const char *THUMB_KEYS[] = { "right", "left" };
 static const char *BTN_KEYS[]   = { "standard", "swap_ab", "swap_abxy" };
 static const char *LR_KEYS[]    = { "sort", "page" };
 static const char *S3D_KEYS[]   = { "off", "zoom", "volume", "text" };
+static const char *S3P_KEYS[]  = { "ui_selection", "ui", "selection", "all" };
+static const char *DEPTH_KEYS[] = { "low", "medium", "high" };
+static const char *S3S_KEYS[]  = { "depth", "media" };
+static const char *CVD_KEYS[]  = { "none", "protanopia", "deuteranopia", "tritanopia", "grayscale" };
+static const char *PS_KEYS[]   = { "stick", "cstick", "dpad" };
+static const char *LINK_KEYS[] = { "ask", "qr", "browser" };
+static const char *HD_KEYS[]   = { "off", "720p", "max" };
+static const char *LED_KEYS[]  = { "off", "blue", "green", "pink", "white", "orange" };
+static const char *NT_KEYS[]   = { "short", "normal", "long" };
 
 static char *trim(char *s)
 {
@@ -90,6 +100,13 @@ static void defaults(void)
     default:              g_cfg.content_lang = CL_ALL; break;
     }
     g_cfg.sfx = 1;
+    g_cfg.stereo_depth = 1;
+    g_cfg.social_auto = 1;
+    g_cfg.friends_on = 1;
+    g_cfg.led_color = 1;
+    g_cfg.notif_time = 1;
+    g_cfg.pass_interval = 1;
+    snprintf(g_cfg.font, sizeof(g_cfg.font), "auto");
     snprintf(g_cfg.music, sizeof(g_cfg.music), "off");
     g_cfg.music_vol = 1;
     g_cfg.default_sort = 0;
@@ -129,14 +146,50 @@ void settings_load(void)
         else if (!strcmp(k, "recent")) snprintf(g_cfg.recent, sizeof(g_cfg.recent), "%s", v);
         else if (!strcmp(k, "subs")) snprintf(g_cfg.subs, sizeof(g_cfg.subs), "%s", v);
         else if (!strcmp(k, "theme")) {
-            for (int t = 0; t < THEMES; t++)
-                if (!strcmp(v, ui_theme_key(t))) g_cfg.theme = t;
+            int t = ui_theme_find(v); /* thèmes intégrés et fichiers sdmc:/3ds/reddit3ds/themes/<nom>.ini */
+            if (t >= 0) g_cfg.theme = t;
         }
+        else if (!strcmp(k, "font")) snprintf(g_cfg.font, sizeof(g_cfg.font), "%s", *v ? v : "auto");
         else if (!strcmp(k, "density")) g_cfg.density = find_key(v, DENS_KEYS, DENSITIES, DENS_NORMAL);
         else if (!strcmp(k, "thumbnails")) g_cfg.thumb_left = find_key(v, THUMB_KEYS, 2, 0);
         else if (!strcmp(k, "buttons")) g_cfg.buttons = find_key(v, BTN_KEYS, BTN_LAYOUTS, BTN_STD);
         else if (!strcmp(k, "lr")) g_cfg.lr_mode = find_key(v, LR_KEYS, LR_MODES, LR_SORT);
         else if (!strcmp(k, "slider_3d")) g_cfg.slider = find_key(v, S3D_KEYS, S3D_MODES, S3D_OFF);
+        else if (!strcmp(k, "post_scroll")) g_cfg.post_scroll = find_key(v, PS_KEYS, POST_SCROLL_MODES, PS_STICK);
+        else if (!strcmp(k, "links")) g_cfg.link_mode = find_key(v, LINK_KEYS, LINK_MODES, LINK_ASK);
+        else if (!strcmp(k, "hd_images")) g_cfg.hd_images = find_key(v, HD_KEYS, 3, 0);
+        else if (!strcmp(k, "profile_name")) snprintf(g_cfg.prof_name, sizeof(g_cfg.prof_name), "%s", v);
+        else if (!strcmp(k, "profile_bio")) snprintf(g_cfg.prof_bio, sizeof(g_cfg.prof_bio), "%s", v);
+        else if (!strcmp(k, "profile_subs")) snprintf(g_cfg.prof_subs, sizeof(g_cfg.prof_subs), "%s", v);
+        else if (!strcmp(k, "profile_mii")) {
+            char nm[24] = "";
+            int c = 0, s = 0, h = 0;
+            const char *bar = strchr(v, '|');
+            if (bar && sscanf(bar + 1, "%d,%d,%d", &c, &s, &h) == 3) {
+                snprintf(nm, sizeof(nm), "%.*s", (int)(bar - v) < 23 ? (int)(bar - v) : 23, v);
+                snprintf(g_cfg.mii_name, sizeof(g_cfg.mii_name), "%s", nm);
+                g_cfg.mii_color = c; g_cfg.mii_skin = s; g_cfg.mii_hair = h;
+                g_cfg.mii_set = 1;
+                const char *bar2 = strchr(bar + 1, '|'); /* nom|couleurs|visage (Mii Studio) */
+                g_cfg.mii_face[0] = '\0';
+                if (bar2 && mii_studio_valid(bar2 + 1)) snprintf(g_cfg.mii_face, sizeof(g_cfg.mii_face), "%s", bar2 + 1);
+            }
+        }
+        else if (!strcmp(k, "pass")) g_cfg.pass_on = !strcmp(v, "on");
+        else if (!strcmp(k, "pass_sleep")) g_cfg.pass_sleep = !strcmp(v, "on");
+        else if (!strcmp(k, "pass_interval")) g_cfg.pass_interval = atoi(v) >= 15 ? 2 : atoi(v) >= 5 ? 1 : 0;
+        else if (!strcmp(k, "friends")) g_cfg.friends_on = strcmp(v, "off") != 0;
+        else if (!strcmp(k, "friends_relay")) snprintf(g_cfg.friends_relay, sizeof(g_cfg.friends_relay), "%s", v);
+        else if (!strcmp(k, "social_auto")) g_cfg.social_auto = strcmp(v, "off") != 0;
+        else if (!strcmp(k, "social_led")) g_cfg.led_color = find_key(v, LED_KEYS, 6, 1);
+        else if (!strcmp(k, "social_notify")) g_cfg.notif_time = find_key(v, NT_KEYS, 3, 1);
+        else if (!strcmp(k, "colorblind")) g_cfg.colorblind = find_key(v, CVD_KEYS, 5, 0);
+        else if (!strcmp(k, "high_contrast")) g_cfg.high_contrast = !strcmp(v, "on");
+        else if (!strcmp(k, "reduce_motion")) g_cfg.reduce_motion = !strcmp(v, "on");
+        else if (!strcmp(k, "stereo_3d")) g_cfg.stereo = !strcmp(v, "on");
+        else if (!strcmp(k, "stereo_parts")) g_cfg.stereo_parts = find_key(v, S3P_KEYS, S3D_PARTS, S3P_UI_SEL);
+        else if (!strcmp(k, "stereo_depth")) g_cfg.stereo_depth = find_key(v, DEPTH_KEYS, 3, 1);
+        else if (!strcmp(k, "stereo_slider")) g_cfg.stereo_slider = find_key(v, S3S_KEYS, S3D_SLIDER_MODES, S3S_DEPTH);
         else if (!strcmp(k, "sounds")) g_cfg.sfx = strcmp(v, "off") != 0;
         else if (!strcmp(k, "sound_pack")) snprintf(g_cfg.sfx_pack, sizeof(g_cfg.sfx_pack), "%s", strcmp(v, "default") ? v : "");
         else if (!strcmp(k, "music"))
@@ -175,6 +228,9 @@ void settings_load(void)
 
 bool settings_save(void)
 {
+    char mii_field[160] = "";
+    if (g_cfg.mii_set) snprintf(mii_field, sizeof(mii_field), "%s|%d,%d,%d%s%s", g_cfg.mii_name, g_cfg.mii_color, g_cfg.mii_skin,
+                                g_cfg.mii_hair, g_cfg.mii_face[0] ? "|" : "", g_cfg.mii_face);
     mkdir("sdmc:/3ds", 0777);
     mkdir(CONFIG_DIR, 0777);
     FILE *f = fopen(CONFIG_PATH, "w");
@@ -187,8 +243,10 @@ bool settings_save(void)
             "# Langue du fil d'accueil : all, fr, en, es, de, it, pt\n"
             "content_lang=%s\n"
             "# Thème : dark, light, black, navy, 3ds, 3ds_red, 3ds_aqua, 3ds_pink, 3ds_purple, 3ds_green, 3ds_white,\n"
-            "#         3ds_black, 3ds_settings, aero, aero_dark, retro_gb, retro_term\n"
+            "#         3ds_black, 3ds_settings, aero, aero_dark, retro_gb, retro_term, ou file:<nom> (themes/<nom>.ini)\n"
             "theme=%s\n"
+            "# Police : auto (celle du thème), system, atkinson, dys, pixel, ou un fichier .bcfnt du dossier polices\n"
+            "font=%s\n"
             "# Disposition du fil : normal, compact, large ; miniatures : right, left\n"
             "density=%s\n"
             "thumbnails=%s\n"
@@ -198,6 +256,40 @@ bool settings_save(void)
             "lr=%s\n"
             "# Curseur 3D : off, zoom (images et vidéos), volume (vidéos), text (taille du texte)\n"
             "slider_3d=%s\n"
+            "# Défilement du post : stick, cstick, dpad ; liens externes : ask, qr, browser ;\n"
+            "# images des posts en haute définition (expérimental) : off, 720p, max\n"
+            "post_scroll=%s\n"
+            "links=%s\n"
+            "hd_images=%s\n"
+            "# Carte de profil : pseudo, bio, subreddits préférés (virgules), Mii (nom|couleur,peau,cheveux|visage)\n"
+            "profile_name=%s\n"
+            "profile_bio=%s\n"
+            "profile_subs=%s\n"
+            "profile_mii=%s\n"
+            "# Mode passage (échanges en arrière-plan avec Red3D Pass) : on, off ; minutes entre deux recherches : 2, 5, 15\n"
+            "pass=%s\n"
+            "pass_interval=%d\n"
+            "# Console fermée dans Red3D : on = écrans éteints, échanges actifs (pas de veille) ; off = veille normale\n"
+            "pass_sleep=%s\n"
+            "# Social : échange automatique (on, off), LED à la réception (off, blue, green, pink, white, orange),\n"
+            "# durée de la notification (short, normal, long)\n"
+            "social_auto=%s\n"
+            "social_led=%s\n"
+            "social_notify=%s\n"
+            "# Partage avec les amis 3DS (à distance, via un relais ntfy) : on, off ; relais (vide = https://ntfy.sh)\n"
+            "friends=%s\n"
+            "friends_relay=%s\n"
+            "# Accessibilité : daltonisme none, protanopia, deuteranopia, tritanopia, grayscale ; contraste élevé et\n"
+            "# animations réduites : on, off\n"
+            "colorblind=%s\n"
+            "high_contrast=%s\n"
+            "reduce_motion=%s\n"
+            "# Relief 3D : off, on ; éléments : ui_selection, ui, selection, all ; profondeur : low, medium, high\n"
+            "# curseur 3D quand le relief est actif : depth (profondeur seulement), media (zoom/volume dans images et vidéos)\n"
+            "stereo_3d=%s\n"
+            "stereo_parts=%s\n"
+            "stereo_depth=%s\n"
+            "stereo_slider=%s\n"
             "# Sons de l'interface : on, off ; pack : default ou un dossier de sdmc:/3ds/reddit3ds/sons\n"
             "sounds=%s\n"
             "sound_pack=%s\n"
@@ -242,8 +334,15 @@ bool settings_save(void)
             "# Facultatif : client_id d'une app Reddit \"installed app\" (API officielle)\n"
             "client_id=%s\n",
             LANG_KEYS[g_cfg.ui_lang], CL_KEYS[g_cfg.content_lang],
-            ui_theme_key(g_cfg.theme), DENS_KEYS[g_cfg.density], THUMB_KEYS[g_cfg.thumb_left], BTN_KEYS[g_cfg.buttons],
+            ui_theme_key_ex(g_cfg.theme), g_cfg.font[0] ? g_cfg.font : "auto", DENS_KEYS[g_cfg.density], THUMB_KEYS[g_cfg.thumb_left], BTN_KEYS[g_cfg.buttons],
             LR_KEYS[g_cfg.lr_mode], S3D_KEYS[g_cfg.slider],
+            PS_KEYS[g_cfg.post_scroll], LINK_KEYS[g_cfg.link_mode], HD_KEYS[g_cfg.hd_images],
+            g_cfg.prof_name, g_cfg.prof_bio, g_cfg.prof_subs, mii_field, g_cfg.pass_on ? "on" : "off",
+            g_cfg.pass_interval == 2 ? 15 : g_cfg.pass_interval == 1 ? 5 : 2, g_cfg.pass_sleep ? "on" : "off",
+            g_cfg.social_auto ? "on" : "off", LED_KEYS[g_cfg.led_color], NT_KEYS[g_cfg.notif_time],
+            g_cfg.friends_on ? "on" : "off", g_cfg.friends_relay,
+            CVD_KEYS[g_cfg.colorblind], g_cfg.high_contrast ? "on" : "off", g_cfg.reduce_motion ? "on" : "off",
+            g_cfg.stereo ? "on" : "off", S3P_KEYS[g_cfg.stereo_parts], DEPTH_KEYS[g_cfg.stereo_depth], S3S_KEYS[g_cfg.stereo_slider],
             g_cfg.sfx ? "on" : "off", g_cfg.sfx_pack[0] ? g_cfg.sfx_pack : "default",
             !strcmp(g_cfg.music, "*") ? "random" : g_cfg.music[0] ? g_cfg.music : "default", (g_cfg.music_vol + 1) * 25,
             HOME_KEYS[g_cfg.home_mode], SUG_KEYS[g_cfg.sug_theme], g_cfg.subs, g_cfg.start_sub,

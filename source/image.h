@@ -36,6 +36,8 @@ void img_size(const C2D_Image *img, float *w, float *h);
 void img_draw_fit(const C2D_Image *img, float x, float y, float w, float h, float zoom,
                   float pan_x, float pan_y);
 
+/* Plein écran : nombre max de pixels (720p = 1280 * 720 ; par défaut ~3 Mpx) */
+void img_set_full_cap(int pixels);
 /* Libère toutes les images d'un type (ex. IMG_FULL en sortant du visualiseur). */
 void img_drop_kind(ImgKind kind);
 /* Vide tout le cache d'images */

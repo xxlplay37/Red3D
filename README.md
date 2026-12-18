@@ -7,9 +7,37 @@ A read-only Reddit client for the Nintendo 3DS (homebrew, CFW required), distrib
   notifications, and a touch action bar
 - **Images**: thumbnails in the feed, preview on the bottom screen, images in posts, and a
   **zoomable full-screen viewer** (JPEG and PNG; previews for videos and galleries)
-- **Subreddit search** with icons, member counts, and descriptions
+- **Search**: subreddits, posts (sort, time, within the current subreddit) and a user's posts
+- **Links** in posts and comments open in Red3D when possible (subreddits, posts, users, images, videos, GIFs);
+  other sites as a QR code, in the 3DS browser, or with an installed app listed in `sdmc:/3ds/reddit3ds/apps.txt`
+- Hidden replies (« + N more ») can be loaded
 - **Reddit videos with sound** (`v.redd.it`), up to 360p, streamed or played after full preloading,
-  with pause, volume control, and loading progress
+  with pause, volume control, seeking, zoom and loading progress
+- **Comment media**: images and animated GIFs (Giphy / Reddit) shown in the comments; links open in
+  Red3D (subreddits, posts, images, videos, GIFs); other sites as a **QR code** to scan with a phone, or in the
+  3DS Internet Browser
+- **Social** (local wireless): two consoles with the Social screen open swap their 5-post exchange lists and can
+  send each other posts and subreddits (Internet is paused meanwhile; real StreetPass is not available to homebrew)
+  Options: automatic exchange, notification LED colour, notification time.
+- **Profile cards**: nickname, bio, favourite subreddits and your **real Mii** (picked with the system Mii
+  selector), swapped on each encounter. The Mii face is the official render from Nintendo's Mii Studio server
+  (needs Internet: the Mii's appearance data is sent to that server); a simplified avatar is shown meanwhile.
+- **Console closed:** with Settings > Social > "Console closed" set to *Screens off, swapping*, closing the
+  console while Red3D is open turns the screens off instead of sleeping and keeps swapping (LED on each
+  encounter).
+- **Pass mode** (background swaps with Red3D closed): *in development*, disabled for now (`pass/` is no
+  longer built: launching the background process crashed Luma's process manager).
+- **3DS friends** (remote): chats with the friends of the console's friend list ("..." button > "Chats with my
+  3DS friends"): short text messages, and posts or subreddits sent from a post's "..." button; shared posts open
+  with A. Messages go through a public relay ([ntfy.sh](https://ntfy.sh), set `friends_relay=` in
+  `config.ini` to use your own), are kept 12 h and are **not encrypted** (only Reddit links and your nickname).
+- **Themes and fonts**: built-in themes plus your own `sdmc:/3ds/reddit3ds/themes/<name>.ini` (Settings >
+  Display > "Create an editable theme" writes one to start from: colours, font, text size, corners, borders,
+  shadows, bar/background/selection styles). Fonts: system, Atkinson Hyperlegible, Dys (dyslexia), Pixel, or
+  your own `.bcfnt` files in `sdmc:/3ds/reddit3ds/polices` (made with devkitPro's `mkbcfnt`). Bundled fonts:
+  SIL Open Font License, see `romfs/polices/LICENCES.txt`.
+- **Stereoscopic 3D** (optional), sounds and music, and accessibility options: colour-blind correction
+  (daltonize filter on the whole theme and on images; not on videos), grayscale, high contrast, reduced motion
 - **One-tap translation** of posts and comments (displayed progressively)
 - Color-coded threaded comments, with inertial touch scrolling
 - Sorting: Popular / New / Top (24 h) / Rising, with infinite scrolling
@@ -30,7 +58,9 @@ A read-only Reddit client for the Nintendo 3DS (homebrew, CFW required), distrib
 | Post | A | Open image full-screen |
 | Post | A (video post) | Play the video with sound |
 | Video | A / tap, B | Pause / play, exit |
-| Video | D-pad up/down, L / R | Adjust volume |
+| Video | D-pad up/down, ←/→ | Volume, go back / forward 5 s |
+| Video | L / R, 3D slider (if set) | Zoom (playback controls are locked while zoomed; B returns to 100 %) |
+| Post | Tap a comment image / GIF / « Link » | Open it full-screen, or open the link |
 | Post | Y / Translate button | Translate the post and comments (press again to show the original) |
 | Image | L / R, + / − buttons | Zoom |
 | Image | Circle Pad, D-pad, swipe | Move around the image |
@@ -123,11 +153,14 @@ app.rsf     title description for makerom
 
 - Videos: sound requires `sdmc:/3ds/dspfirm.cdc` (create it once using the DSP1 tool).
   On Old 3DS, decoding is done in software: 270p by default, with the deblocking filter disabled.
-  No seeking; YouTube and other external videos cannot be played.
+  YouTube and other external videos cannot be played.
 - Read-only (no voting, commenting, or account sign-in).
 - Markdown is displayed as raw text.
-- Replies shown as “+ N more not loaded” cannot be expanded (up to 400 comments per post).
-- Animated GIFs: only a static preview is displayed; galleries: only the first image is shown.
+- Up to 400 comments per post; « + N more » replies load on demand with Redlib (not from the archive).
+- Galleries: only the first image is shown. In comments, only the first image or GIF of each comment is shown.
+- External links: the 3DS Internet Browser only supports TLS up to 1.1, so many HTTPS sites will not load.
+  The browser cannot be opened from the `.3dsx` build (Homebrew Launcher).
+- Full-screen images are decoded up to 2048 px (about 3 megapixels) to keep text readable when zooming.
 - No WebP support (images are requested from Reddit's CDN as JPEG/PNG).
 
 ## Video troubleshooting
@@ -142,6 +175,8 @@ FFmpeg track opening, thread creation, audio, first frame, etc.).
 
 
 ## Source used
+
+QR codes: [QR Code generator library](https://www.nayuki.io/page/qr-code-generator-library) by Project Nayuki (MIT, `source/qrcodegen.c`)
 
 FourthTube : https://github.com/erievs/FourthTube
 

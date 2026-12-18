@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Compile une version minimale de FFmpeg pour la 3DS : vidéo Reddit (MP4, H.264, AAC) et sons / musique
-# de l'interface (OGG Vorbis, MP3, WAV).
+# de l'interface (OGG Vorbis, MP3, WAV), GIF animés des commentaires.
 # FFMPEG_CONF : à changer quand la configuration change (build.sh recompile alors FFmpeg).
 # Usage : tools/build_ffmpeg.sh <dossier de travail> <préfixe d'installation>
 set -euo pipefail
 WORK="$1"
 PREFIX="$2"
 VER=6.1.2
-FFMPEG_CONF="video+sons-1"
+FFMPEG_CONF="video+sons+gif-2"
 : "${DEVKITPRO:?DEVKITPRO non défini}"
 : "${DEVKITARM:?DEVKITARM non défini}"
 
@@ -32,6 +32,7 @@ echo "  configuration..."
     --enable-demuxer=mov --enable-decoder=h264 --enable-decoder=aac \
     --enable-parser=h264 --enable-parser=aac \
     --enable-demuxer=ogg --enable-demuxer=mp3 --enable-demuxer=wav \
+    --enable-demuxer=gif --enable-decoder=gif \
     --enable-decoder=vorbis --enable-decoder=mp3float --enable-decoder=pcm_s16le \
     --enable-parser=vorbis --enable-parser=mpegaudio \
     --extra-cflags="$ARCHF -D__3DS__ -O2 -ffunction-sections -fdata-sections -Wno-incompatible-pointer-types -Wno-int-conversion -I$DEVKITPRO/libctru/include" \

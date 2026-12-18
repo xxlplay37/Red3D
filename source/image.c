@@ -1,6 +1,8 @@
 #include "image.h"
 #include "net.h"
+#include "ui.h" /* correction daltonienne des images */
 
+#include <math.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,6 +12,9 @@
 #include <png.h>
 
 #define URL_MAX 600
+#define FULL_MAX_PIXELS (2048 * 1536) /* plein écran : ~6 Mo en RGB565 */
+#define TILE 1024                     /* taille max d'une texture GPU */
+#define MAX_TILES 4
 
 /* Deux files : les miniatures ne sont jamais bloquées par une grosse image, et inversement. */
 #define NWORKERS 2
@@ -36,14 +41,27 @@ typedef struct {
     C3D_Tex tex;
     Tex3DS_SubTexture sub;
     C2D_Image img;
+    /* plein écran : image découpée en tuiles RGB565 (ntx x nty), img.subtex = dimensions complètes */
+    bool tiled;
+    int ntx, nty, ttw[2], tth[2];
+    u16 *tpix[MAX_TILES];
+    C3D_Tex ttex[MAX_TILES];
+    Tex3DS_SubTexture tsub[MAX_TILES];
 } Entry;
 
 static const int POOL[IMG_KINDS]  = { 48, 6, 1 };
-static const int MAXW[IMG_KINDS]  = { 128, 400, 1024 };
-static const int MAXH[IMG_KINDS]  = { 128, 240, 1024 };
+/* Plein écran : jusqu'à 2048 px, découpé en textures de 1024 au plus (limite du GPU) pour lire du texte en zoomant */
+static const int MAXW[IMG_KINDS]  = { 128, 400, 2048 };
+static const int MAXH[IMG_KINDS]  = { 128, 240, 2048 };
 static const size_t MAXDL[IMG_KINDS] = { 12u << 20, 12u << 20, 12u << 20 };
 
 static volatile int s_quality; /* 0 normale, 1 haute, 2 très haute */
+static volatile int s_full_cap = FULL_MAX_PIXELS; /* pixels max d'une image plein écran */
+
+void img_set_full_cap(int pixels)
+{
+    s_full_cap = pixels < 256 * 256 ? 256 * 256 : pixels > FULL_MAX_PIXELS ? FULL_MAX_PIXELS : pixels;
+}
 
 /* Taille max du décodage : l'aperçu grandit avec la qualité (512x256 = même texture GPU que 400x240) */
 static int max_w(ImgKind k) { return (k == IMG_PREVIEW && s_quality >= 1) ? 512 : MAXW[k]; }
@@ -94,14 +112,22 @@ typedef struct {
     int sw, sh, dw, dh, tw, th;
     u32 *acc, *cnt;
     int cur_dy;
-    u32 *out;
+    u32 *out;            /* une texture RGBA8 (miniatures, aperçus) */
+    bool tiled;          /* plein écran : tuiles RGB565 de TILE px au plus */
+    bool cvd;            /* mode daltonien : couleurs corrigées */
+    int ntx, nty, ttw[2], tth[2];
+    u16 *tile[MAX_TILES];
 } Scaler;
+
+static void scaler_free(Scaler *s);
 
 static bool scaler_init(Scaler *s, int sw, int sh, int maxw, int maxh)
 {
     float k = 1.0f;
     if (sw > maxw) k = (float)maxw / sw;
     if (sh * k > maxh) k = (float)maxh / sh;
+    bool tiled = maxw > TILE || maxh > TILE;
+    if (tiled && (float)sw * k * sh * k > s_full_cap) k = sqrtf((float)s_full_cap / ((float)sw * sh));
     s->sw = sw; s->sh = sh;
     s->dw = (int)(sw * k); if (s->dw < 1) s->dw = 1;
     s->dh = (int)(sh * k); if (s->dh < 1) s->dh = 1;
@@ -109,11 +135,25 @@ static bool scaler_init(Scaler *s, int sw, int sh, int maxw, int maxh)
     s->th = next_pow2(s->dh);
     s->acc = calloc((size_t)s->dw * 4, sizeof(u32));
     s->cnt = calloc((size_t)s->dw, sizeof(u32));
-    s->out = calloc((size_t)s->tw * s->th, sizeof(u32));
     s->cur_dy = 0;
-    if (!s->acc || !s->cnt || !s->out) {
-        free(s->acc); free(s->cnt); free(s->out);
-        s->acc = s->cnt = s->out = NULL;
+    s->tiled = tiled;
+    s->cvd = ui_cvd_active();
+    if (tiled) {
+        s->ntx = (s->dw + TILE - 1) / TILE;
+        s->nty = (s->dh + TILE - 1) / TILE;
+        for (int c = 0; c < s->ntx; c++) s->ttw[c] = next_pow2(s->dw - c * TILE < TILE ? s->dw - c * TILE : TILE);
+        for (int r = 0; r < s->nty; r++) s->tth[r] = next_pow2(s->dh - r * TILE < TILE ? s->dh - r * TILE : TILE);
+        for (int r = 0; r < s->nty; r++)
+            for (int c = 0; c < s->ntx; c++)
+                if (!(s->tile[r * s->ntx + c] = calloc((size_t)s->ttw[c] * s->tth[r], sizeof(u16)))) {
+                    scaler_free(s);
+                    return false;
+                }
+    } else {
+        s->out = calloc((size_t)s->tw * s->th, sizeof(u32));
+    }
+    if (!s->acc || !s->cnt || (!tiled && !s->out)) {
+        scaler_free(s);
         return false;
     }
     return true;
@@ -123,6 +163,7 @@ static void scaler_free(Scaler *s)
 {
     free(s->acc); free(s->cnt); free(s->out);
     s->acc = s->cnt = s->out = NULL;
+    for (int i = 0; i < MAX_TILES; i++) { free(s->tile[i]); s->tile[i] = NULL; }
 }
 
 static void scaler_flush(Scaler *s)
@@ -132,7 +173,18 @@ static void scaler_flush(Scaler *s)
         u32 n = s->cnt[x] ? s->cnt[x] : 1;
         u32 r = s->acc[x * 4] / n, g = s->acc[x * 4 + 1] / n;
         u32 b = s->acc[x * 4 + 2] / n, a = s->acc[x * 4 + 3] / n;
-        s->out[tile_index(x, s->cur_dy, s->tw)] = (r << 24) | (g << 16) | (b << 8) | a;
+        if (s->cvd) {
+            u8 cr = (u8)r, cg = (u8)g, cb = (u8)b;
+            ui_cvd_pixel(&cr, &cg, &cb);
+            r = cr; g = cg; b = cb;
+        }
+        if (s->tiled) { /* RGB565 dans la tuile (colonne x / TILE, ligne y / TILE) */
+            int c = x / TILE, r0 = s->cur_dy / TILE;
+            s->tile[r0 * s->ntx + c][tile_index(x % TILE, s->cur_dy % TILE, s->ttw[c])] =
+                (u16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        } else {
+            s->out[tile_index(x, s->cur_dy, s->tw)] = (r << 24) | (g << 16) | (b << 8) | a;
+        }
     }
     memset(s->acc, 0, (size_t)s->dw * 4 * sizeof(u32));
     memset(s->cnt, 0, (size_t)s->dw * sizeof(u32));
@@ -378,7 +430,15 @@ static void worker(void *arg)
             LightLock_Lock(&s_lock);
             w->current = NULL;
             if (e->gen == gen && e->state == E_LOADING) {
-                if (ok) {
+                if (ok && sc.tiled) {
+                    e->tiled = true;
+                    e->ntx = sc.ntx; e->nty = sc.nty;
+                    for (int t = 0; t < 2; t++) { e->ttw[t] = sc.ttw[t]; e->tth[t] = sc.tth[t]; }
+                    for (int t = 0; t < MAX_TILES; t++) { e->tpix[t] = sc.tile[t]; sc.tile[t] = NULL; }
+                    e->w = sc.dw; e->h = sc.dh;
+                    e->state = E_DECODED;
+                } else if (ok) {
+                    e->tiled = false;
                     e->pixels = (u8 *)sc.out;
                     e->w = sc.dw; e->h = sc.dh; e->tw = sc.tw; e->th = sc.th;
                     e->state = E_DECODED;
@@ -392,7 +452,7 @@ static void worker(void *arg)
                 }
             }
             LightLock_Unlock(&s_lock);
-            free(sc.out);
+            scaler_free(&sc); /* ce qui n'a pas été transmis à l'entrée */
         }
     }
 }
@@ -419,7 +479,12 @@ void img_init(void)
 
 static void entry_reset(Entry *e)
 {
-    if (e->state == E_READY) C3D_TexDelete(&e->tex);
+    if (e->state == E_READY) {
+        if (e->tiled) for (int t = 0; t < e->ntx * e->nty; t++) C3D_TexDelete(&e->ttex[t]);
+        else C3D_TexDelete(&e->tex);
+    }
+    for (int t = 0; t < MAX_TILES; t++) { free(e->tpix[t]); e->tpix[t] = NULL; }
+    e->tiled = false;
     free(e->pixels);
     e->pixels = NULL;
     e->state = E_EMPTY;
@@ -448,6 +513,50 @@ void img_exit(void)
     }
 }
 
+/* Envoie au GPU les tuiles d'une image plein écran (RGB565), si la mémoire linéaire le permet */
+static void upload_tiles(Entry *e, u32 now)
+{
+    size_t need = 0;
+    for (int r = 0; r < e->nty; r++)
+        for (int c = 0; c < e->ntx; c++) need += (size_t)e->ttw[c] * e->tth[r] * 2;
+    /* on garde de la marge pour le son, la vidéo et les autres images */
+    bool ok = linearSpaceFree() > need + 3 * 1024 * 1024;
+    int done = 0;
+    for (int r = 0; ok && r < e->nty; r++)
+        for (int c = 0; ok && c < e->ntx; c++) {
+            int t = r * e->ntx + c;
+            if (!C3D_TexInit(&e->ttex[t], e->ttw[c], e->tth[r], GPU_RGB565)) { ok = false; break; }
+            done++;
+            memcpy(e->ttex[t].data, e->tpix[t], (size_t)e->ttw[c] * e->tth[r] * 2);
+            C3D_TexFlush(&e->ttex[t]);
+            C3D_TexSetFilter(&e->ttex[t], GPU_LINEAR, GPU_LINEAR);
+            C3D_TexSetWrap(&e->ttex[t], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+            int pw = e->w - c * TILE < TILE ? e->w - c * TILE : TILE, ph = e->h - r * TILE < TILE ? e->h - r * TILE : TILE;
+            Tex3DS_SubTexture *s = &e->tsub[t];
+            s->width = (u16)pw;
+            s->height = (u16)ph;
+            s->left = 0.0f;
+            s->top = 1.0f;
+            s->right = (float)pw / e->ttw[c];
+            s->bottom = 1.0f - (float)ph / e->tth[r];
+        }
+    for (int t = 0; t < MAX_TILES; t++) { free(e->tpix[t]); e->tpix[t] = NULL; }
+    if (!ok) { /* mémoire insuffisante : échec (pas de nouvel essai) */
+        for (int t = 0; t < done; t++) C3D_TexDelete(&e->ttex[t]);
+        e->tiled = false;
+        e->state = E_FAILED;
+        e->fail_frame = now;
+        e->tries = MAX_TRIES;
+        return;
+    }
+    /* img : dimensions complètes (img_size, img_draw_fit dessinent les tuiles) */
+    e->sub.width = (u16)e->w;
+    e->sub.height = (u16)e->h;
+    e->img.tex = &e->ttex[0];
+    e->img.subtex = &e->sub;
+    e->state = E_READY;
+}
+
 void img_frame(void)
 {
     s_frame++;
@@ -466,6 +575,10 @@ void img_frame(void)
             Entry *e = &s_entries[k][i];
             if (e->state == E_QUEUED) wake[worker_of((ImgKind)k)] = true;
             if (e->state != E_DECODED) continue;
+            if (e->tiled) {
+                upload_tiles(e, now);
+                continue;
+            }
             if (!C3D_TexInit(&e->tex, e->tw, e->th, GPU_RGBA8)) {
                 free(e->pixels);
                 e->pixels = NULL;
@@ -569,6 +682,15 @@ void img_size(const C2D_Image *img, float *w, float *h)
     *h = img->subtex->height;
 }
 
+/* Entrée plein écran découpée en tuiles correspondant à cette image (NULL sinon, ex. image d'une vidéo) */
+static const Entry *tiled_entry(const C2D_Image *img)
+{
+    const Entry *pool = s_entries[IMG_FULL];
+    for (int i = 0; pool && i < POOL[IMG_FULL]; i++)
+        if (&pool[i].img == img) return pool[i].tiled ? &pool[i] : NULL;
+    return NULL;
+}
+
 void img_draw_fit(const C2D_Image *img, float x, float y, float w, float h, float zoom,
                   float pan_x, float pan_y)
 {
@@ -577,7 +699,21 @@ void img_draw_fit(const C2D_Image *img, float x, float y, float w, float h, floa
     if (ih * k > h) k = h / ih;
     k *= zoom;
     float dw = iw * k, dh = ih * k;
-    C2D_DrawImageAt(*img, x + (w - dw) / 2 + pan_x, y + (h - dh) / 2 + pan_y, 0.5f, NULL, k, k);
+    float x0 = x + (w - dw) / 2 + pan_x, y0 = y + (h - dh) / 2 + pan_y;
+    const Entry *e = tiled_entry(img);
+    if (!e) {
+        C2D_DrawImageAt(*img, x0, y0, 0.5f, NULL, k, k);
+        return;
+    }
+    for (int r = 0; r < e->nty; r++)
+        for (int c = 0; c < e->ntx; c++) {
+            int t = r * e->ntx + c;
+            float tx = x0 + c * TILE * k, ty = y0 + r * TILE * k;
+            float tw = e->tsub[t].width * k, th = e->tsub[t].height * k;
+            if (tx > 400 || ty > 240 || tx + tw < 0 || ty + th < 0) continue; /* hors écran */
+            C2D_Image ti = { (C3D_Tex *)&e->ttex[t], &e->tsub[t] }; /* citro2d ne modifie pas la texture */
+            C2D_DrawImageAt(ti, tx, ty, 0.5f, NULL, k, k);
+        }
 }
 
 void img_drop_kind(ImgKind kind)

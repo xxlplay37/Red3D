@@ -5,15 +5,35 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <stddef.h>
+#include <dirent.h>
+#include <sys/stat.h>
 
 static C2D_TextBuf s_buf;
 static float s_line_feed = 30.0f;
 static float s_ascii_adv[128];
 static float s_mul = 1.0f; /* taille du texte (paramètres) */
+static float s_user_mul = 1.0f, s_theme_mul = 1.0f; /* taille choisie × facteur du thème (fichier de thème) */
+
+/* Police : NULL = police du système. Une police personnalisée (.bcfnt) est mise à l'échelle pour garder la même
+ * hauteur de ligne que celle du système (mise en page inchangée) ; les caractères qu'elle n'a pas (japonais,
+ * symboles...) sont dessinés avec la police du système. */
+static C2D_Font s_font;
+static float s_font_k = 1.0f, s_font_dy;
+static int s_font_alter = -1;
+
+static bool font_has(u32 cp)
+{
+    if (!s_font) return false;
+    return C2D_FontGlyphIndexFromCodePoint(s_font, cp) != s_font_alter;
+}
+static bool s_reduce_motion; /* accessibilité : pas de clignotement ni de glissement */
 
 void ui_set_text_scale(float m)
 {
-    s_mul = m;
+    s_user_mul = m;
+    s_mul = s_user_mul * s_theme_mul;
 }
 
 static int utf8_next(const char *p, u32 *cp)
@@ -39,9 +59,10 @@ static int utf8_next(const char *p, u32 *cp)
 
 static float glyph_adv_raw(u32 cp)
 {
-    int gi = C2D_FontGlyphIndexFromCodePoint(NULL, cp);
-    charWidthInfo_s *w = C2D_FontGetCharWidthInfo(NULL, gi);
-    return w ? (float)w->charWidth : 0.0f;
+    C2D_Font f = font_has(cp) ? s_font : NULL;
+    int gi = C2D_FontGlyphIndexFromCodePoint(f, cp);
+    charWidthInfo_s *w = C2D_FontGetCharWidthInfo(f, gi);
+    return w ? (float)w->charWidth * (f ? s_font_k : 1.0f) : 0.0f;
 }
 
 /* ------------------------------------------------------------------ */
@@ -158,11 +179,13 @@ void ui_init(void)
 {
     ui_set_theme(TH_DARK);
     fontEnsureMapped();
-    s_buf = C2D_TextBufNew(16384);
+    s_buf = C2D_TextBufNew(20000); /* marge pour le relief (écran du haut dessiné deux fois) */
     FINF_s *info = C2D_FontGetInfo(NULL);
     if (info && info->lineFeed) s_line_feed = info->lineFeed;
     for (u32 c = 0; c < 128; c++)
         s_ascii_adv[c] = (c < 32) ? 0.0f : glyph_adv_raw(c);
+    ui_themes_scan();
+    ui_fonts_scan();
 }
 
 void ui_exit(void)
@@ -173,10 +196,37 @@ void ui_exit(void)
 
 u32 g_ui_frame;
 
+static int s_toast_t;
+
 void ui_frame_begin(void)
 {
     C2D_TextBufClear(s_buf);
     g_ui_frame++;
+    if (s_toast_t > 0) s_toast_t--; /* une fois par image, même si l'écran du haut est dessiné deux fois (3D) */
+}
+
+/* ------------------------------------------------------------------ */
+/* Relief (3D stéréoscopique)                                         */
+
+static float s_eye;       /* -1 œil gauche, +1 œil droit, 0 : pas de relief */
+static float s_eye_px;    /* décalage (px) d'un élément au plan 1 */
+static float s_bg_depth, s_toast_depth, s_sel_depth;
+
+void ui_stereo_set(float eye, float px, float bg_depth, float toast_depth, float sel_depth)
+{
+    s_sel_depth = sel_depth;
+    s_eye = eye;
+    s_eye_px = px;
+    s_bg_depth = bg_depth;
+    s_toast_depth = toast_depth;
+    C2D_ViewReset();
+}
+
+void ui_layer(float depth)
+{
+    C2D_ViewReset();
+    /* plan > 0 : en avant de l'écran (image de l'œil gauche décalée à droite, celle de l'œil droit à gauche) */
+    if (s_eye != 0 && s_eye_px > 0 && depth != 0) C2D_ViewTranslate(-s_eye * depth * s_eye_px, 0);
 }
 
 float ui_line_height(float scale)
@@ -196,12 +246,44 @@ float ui_text_width(const char *s, float scale)
     return w * scale;
 }
 
-static void draw_run(const char *run, float x, float y, float scale, u32 color)
+static void draw_seg(const char *seg, bool custom, float x, float y, float scale, u32 color)
 {
     C2D_Text t;
-    C2D_TextParse(&t, s_buf, run);
+    if (custom) C2D_TextFontParse(&t, s_font, s_buf, seg);
+    else C2D_TextParse(&t, s_buf, seg);
     C2D_TextOptimize(&t);
-    C2D_DrawText(&t, C2D_WithColor, x, y, 0.5f, scale, scale, color);
+    float k = custom ? scale * s_font_k : scale;
+    C2D_DrawText(&t, C2D_WithColor, x, custom ? y + s_font_dy * scale : y, 0.5f, k, k, color);
+}
+
+static void draw_run(const char *run, float x, float y, float scale, u32 color)
+{
+    if (!s_font) {
+        draw_seg(run, false, x, y, scale, color);
+        return;
+    }
+    /* police personnalisée : morceaux successifs, police du système pour les caractères absents */
+    char seg[520];
+    size_t sn = 0;
+    bool cur = true;
+    float sx = x, w = 0;
+    for (const char *p = run; *p;) {
+        u32 cp;
+        int n = utf8_next(p, &cp);
+        bool c = cp < 32 || font_has(cp);
+        if (sn && c != cur) {
+            seg[sn] = '\0';
+            draw_seg(seg, cur, sx, y, scale, color);
+            sx += w;
+            sn = 0;
+            w = 0;
+        }
+        cur = c;
+        if (sn + (size_t)n < sizeof(seg)) { memcpy(seg + sn, p, (size_t)n); sn += (size_t)n; }
+        w += glyph_adv(cp) * scale;
+        p += n;
+    }
+    if (sn) { seg[sn] = '\0'; draw_seg(seg, cur, sx, y, scale, color); }
 }
 
 static const char *swap_glyphs(const char *s, char *tmp, size_t n);
@@ -373,7 +455,15 @@ void doc_draw(const Doc *d, float vx, float vy, float vw, float vh, float scroll
         C2D_DrawRectSolid(vx, t, 0.4f, vw, b - t, COL_SEL);
         C2D_DrawRectSolid(vx, t, 0.45f, 3, b - t, COL_ACCENT);
     }
-    for (int i = 0; i < d->nlines; i++) {
+    /* première ligne visible par dichotomie (lignes rangées par hauteur) : les longs fils ne sont plus
+     * parcourus depuis le début à chaque image */
+    int lo = 0, hi = d->nlines;
+    while (lo < hi) {
+        int mid = (lo + hi) / 2;
+        if (d->lines[mid].y - scroll + vy + 40 < vy) lo = mid + 1; /* 40 px : plus haute ligne possible */
+        else hi = mid;
+    }
+    for (int i = lo; i < d->nlines; i++) {
         const DocLine *l = &d->lines[i];
         float lh = ui_line_height(l->scale);
         float y = l->y - scroll + vy;
@@ -616,7 +706,6 @@ bool ui_button(float x, float y, float w, float h, const char *label, bool prima
 /* Notification                                                       */
 
 static char s_toast[160];
-static int s_toast_t;
 
 void ui_toast(const char *msg)
 {
@@ -624,18 +713,25 @@ void ui_toast(const char *msg)
     s_toast_t = 150;
 }
 
+void ui_toast_for(const char *msg, int frames)
+{
+    snprintf(s_toast, sizeof(s_toast), "%s", msg);
+    s_toast_t = frames < 30 ? 30 : frames;
+}
+
 void ui_draw_toast(float sw)
 {
     if (s_toast_t <= 0) return;
-    s_toast_t--;
+    ui_layer(s_toast_depth);
     const float sc = 0.45f;
     float tw = ui_text_width(s_toast, sc);
     if (tw > sw - 40) tw = sw - 40;
     float w = tw + 24, h = ui_line_height(sc) + 10;
     float x = (sw - w) / 2, y = 240 - h - 10;
-    if (s_toast_t < 15) y += (15 - s_toast_t) * 3; /* glisse vers le bas en disparaissant */
+    if (s_toast_t < 15 && !s_reduce_motion) y += (15 - s_toast_t) * 3; /* glisse vers le bas en disparaissant */
     ui_rrect(x, y, w, h, h / 2, g_th.toast);
     ui_text(x + 12, y + 5, sc, COL_OVERLAY, s_toast);
+    ui_layer(0);
 }
 
 /* ------------------------------------------------------------------ */
@@ -775,10 +871,23 @@ static const Theme THEMES_TAB[THEMES] = {
 
 Theme g_th;
 
+static Theme s_base;            /* thème choisi, avant les réglages d'accessibilité (exporté tel quel) */
+static char s_theme_font[48];    /* police demandée par le thème ("" : celle du système) */
+static bool theme_load_file(int i);
+
 void ui_set_theme(int t)
 {
-    if (t < 0 || t >= THEMES) t = TH_DARK;
-    g_th = THEMES_TAB[t];
+    if (t < 0 || t >= ui_theme_count()) t = TH_DARK;
+    s_theme_mul = 1.0f;
+    s_theme_font[0] = '\0';
+    if (t >= THEMES && theme_load_file(t - THEMES)) {
+        g_th = s_base;
+    } else {
+        if (t >= THEMES) t = TH_DARK;
+        g_th = s_base = THEMES_TAB[t];
+        if (t == TH_GB || t == TH_TERM) snprintf(s_theme_font, sizeof(s_theme_font), "pixel");
+    }
+    s_mul = s_user_mul * s_theme_mul;
 }
 
 static const struct { const char *key, *fr, *en; } THEME_INFO[THEMES] = {
@@ -803,8 +912,281 @@ static const struct { const char *key, *fr, *en; } THEME_INFO[THEMES] = {
 
 const char *ui_theme_name(int t, int fr)
 {
+    if (t >= THEMES && t < ui_theme_count()) return ui_custom_theme_name(t - THEMES);
     if (t < 0 || t >= THEMES) t = TH_DARK;
     return fr ? THEME_INFO[t].fr : THEME_INFO[t].en;
+}
+
+/* ------------------------------------------------------------------ */
+/* Thèmes personnalisés : sdmc:/3ds/reddit3ds/themes/<nom>.ini                                         */
+
+#define MAX_CUSTOM 24
+static char s_custom[MAX_CUSTOM][40];
+static int s_ncustom;
+
+int ui_theme_count(void) { return THEMES + s_ncustom; }
+
+const char *ui_custom_theme_name(int i)
+{
+    return (i >= 0 && i < s_ncustom) ? s_custom[i] : "?";
+}
+
+int ui_theme_find(const char *key)
+{
+    if (!strncmp(key, "file:", 5)) {
+        for (int i = 0; i < s_ncustom; i++)
+            if (!strcmp(s_custom[i], key + 5)) return THEMES + i;
+        return -1;
+    }
+    for (int t = 0; t < THEMES; t++)
+        if (!strcmp(key, THEME_INFO[t].key)) return t;
+    return -1;
+}
+
+const char *ui_theme_key_ex(int t)
+{
+    static char k[48];
+    if (t >= THEMES && t < ui_theme_count()) {
+        snprintf(k, sizeof(k), "file:%s", s_custom[t - THEMES]);
+        return k;
+    }
+    return ui_theme_key(t);
+}
+
+static const char *SEL_NAMES[] = { "ring", "glow", "box", "aero" };
+static const char *BAR_NAMES[] = { "flat", "gloss", "retro", "glass" };
+static const char *BG_NAMES[] = { "plain", "stripes", "dots", "scanlines", "aero" };
+
+static const struct { const char *key; size_t off; } COLOR_KEYS[] = {
+    { "background", offsetof(Theme, bg) },       { "background_bottom", offsetof(Theme, bg2) },
+    { "bar", offsetof(Theme, bar) },             { "bar_bottom", offsetof(Theme, bar2) },
+    { "card", offsetof(Theme, card) },           { "card_selected", offsetof(Theme, card_hi) },
+    { "line", offsetof(Theme, line) },           { "border", offsetof(Theme, border) },
+    { "text", offsetof(Theme, text) },           { "title", offsetof(Theme, strong) },
+    { "text_dim", offsetof(Theme, dim) },        { "accent", offsetof(Theme, accent) },
+    { "accent2", offsetof(Theme, accent2) },     { "on_accent", offsetof(Theme, onacc) },
+    { "link", offsetof(Theme, link) },           { "green", offsetof(Theme, green) },
+    { "red", offsetof(Theme, red) },             { "yellow", offsetof(Theme, yellow) },
+    { "toast", offsetof(Theme, toast) },         { "pattern", offsetof(Theme, pattern) },
+};
+
+static int name_index(const char *v, const char *const *names, int n, int def)
+{
+    for (int i = 0; i < n; i++)
+        if (!strcasecmp(v, names[i])) return i;
+    return def;
+}
+
+/* "#RRGGBB" ou "#RRGGBBAA" (le # est facultatif) */
+static bool parse_color(const char *v, u32 *out)
+{
+    if (*v == '#') v++;
+    size_t n = strspn(v, "0123456789abcdefABCDEF");
+    if (n != 6 && n != 8) return false;
+    unsigned long x = strtoul(v, NULL, 16);
+    unsigned r, g, b, a = 0xFF;
+    if (n == 8) { r = (x >> 24) & 0xFF; g = (x >> 16) & 0xFF; b = (x >> 8) & 0xFF; a = x & 0xFF; }
+    else { r = (x >> 16) & 0xFF; g = (x >> 8) & 0xFF; b = x & 0xFF; }
+    *out = r | g << 8 | b << 16 | (u32)a << 24;
+    return true;
+}
+
+static bool theme_load_file(int i)
+{
+    if (i < 0 || i >= s_ncustom) return false;
+    char path[128];
+    snprintf(path, sizeof(path), UI_THEME_DIR "/%s.ini", s_custom[i]);
+    FILE *f = fopen(path, "r");
+    if (!f) return false;
+    s_base = THEMES_TAB[TH_DARK];
+    char line[200];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char *eq = strchr(line, '=');
+        if (!eq || line[0] == '#' || line[0] == ';') continue;
+        *eq = '\0';
+        char *k = line, *v = eq + 1;
+        while (*k == ' ') k++;
+        for (char *e = k + strlen(k); e > k && e[-1] == ' '; ) *--e = '\0';
+        while (*v == ' ') v++;
+        for (char *e = v + strlen(v); e > v && (e[-1] == ' ' || e[-1] == '\t'); ) *--e = '\0';
+        char *hash = strstr(v, " #"); /* commentaire en fin de ligne */
+        if (hash) { *hash = '\0'; for (char *e = v + strlen(v); e > v && e[-1] == ' '; ) *--e = '\0'; }
+        if (!strcmp(k, "base")) { /* point de départ : un thème intégré, puis les lignes suivantes le modifient */
+            for (int t = 0; t < THEMES; t++)
+                if (!strcmp(v, THEME_INFO[t].key)) s_base = THEMES_TAB[t];
+            continue;
+        }
+        bool done = false;
+        for (size_t c = 0; c < sizeof(COLOR_KEYS) / sizeof(COLOR_KEYS[0]); c++)
+            if (!strcmp(k, COLOR_KEYS[c].key)) {
+                parse_color(v, (u32 *)((u8 *)&s_base + COLOR_KEYS[c].off));
+                done = true;
+            }
+        if (done) continue;
+        if (!strcmp(k, "corners")) s_base.radius = strtof(v, NULL) < 0 ? 0 : strtof(v, NULL) > 3 ? 3 : strtof(v, NULL);
+        else if (!strcmp(k, "border_width")) s_base.border_w = (u8)(atoi(v) < 0 ? 0 : atoi(v) > 4 ? 4 : atoi(v));
+        else if (!strcmp(k, "shadow")) s_base.shadow = (u8)(atoi(v) < 0 ? 0 : atoi(v) > 8 ? 8 : atoi(v));
+        else if (!strcmp(k, "selection")) s_base.sel = (u8)name_index(v, SEL_NAMES, 4, s_base.sel);
+        else if (!strcmp(k, "bars")) s_base.bar_style = (u8)name_index(v, BAR_NAMES, 4, s_base.bar_style);
+        else if (!strcmp(k, "background_style")) s_base.bg_style = (u8)name_index(v, BG_NAMES, 5, s_base.bg_style);
+        else if (!strcmp(k, "font")) snprintf(s_theme_font, sizeof(s_theme_font), "%s", strcmp(v, "system") ? v : "");
+        else if (!strcmp(k, "text_size")) {
+            float m = strtof(v, NULL);
+            s_theme_mul = m < 0.7f ? 0.7f : m > 1.4f ? 1.4f : m;
+        }
+    }
+    fclose(f);
+    return true;
+}
+
+static void hexcol(FILE *f, const char *key, u32 c, const char *comment)
+{
+    fprintf(f, "%-18s= #%02X%02X%02X", key, (unsigned)(c & 0xFF), (unsigned)((c >> 8) & 0xFF), (unsigned)((c >> 16) & 0xFF));
+    if ((c >> 24) != 0xFF) fprintf(f, "%02X", (unsigned)(c >> 24));
+    fprintf(f, "%s%s\n", comment ? "   # " : "", comment ? comment : "");
+}
+
+static const char THEME_HELP[] =
+    "# Thème Red3D. Modifie les valeurs, enregistre, puis choisis le thème dans Paramètres > Affichage > Thème\n"
+    "# (le fichier est relu à chaque fois). Couleurs : #RRGGBB ou #RRGGBBAA (AA = opacité). Lignes absentes :\n"
+    "# valeur du thème « base ». Police : system, atkinson, dys, pixel, ou un fichier .bcfnt du dossier\n"
+    "# sdmc:/3ds/reddit3ds/polices (écrire son nom, ex. font=ma_police.bcfnt).\n";
+
+bool ui_theme_export(const char *name)
+{
+    mkdir("sdmc:/3ds", 0777);
+    mkdir("sdmc:/3ds/reddit3ds", 0777);
+    mkdir(UI_THEME_DIR, 0777);
+    char path[128];
+    snprintf(path, sizeof(path), UI_THEME_DIR "/%.80s.ini", name);
+    FILE *f = fopen(path, "w");
+    if (!f) return false;
+    const Theme *t = &s_base;
+    fputs(THEME_HELP, f);
+    fprintf(f, "\n# Police (system, atkinson, dys, pixel, ou fichier.bcfnt) et taille du texte (0.7 à 1.4)\n");
+    fprintf(f, "font              = %s\ntext_size         = %.2f\n", s_theme_font[0] ? s_theme_font : "system", s_theme_mul);
+    fprintf(f, "\n# Forme : arrondis (0 = coins carrés, 1 = normal, 3 max), contour (0-4 px), ombre (0-8 px)\n");
+    fprintf(f, "corners           = %.2f\nborder_width      = %d\nshadow            = %d\n", t->radius, t->border_w, t->shadow);
+    fprintf(f, "# Sélection : ring, glow, box, aero ; barres : flat, gloss, retro, glass\n");
+    fprintf(f, "# Fond : plain, stripes, dots, scanlines, aero\n");
+    fprintf(f, "selection         = %s\nbars              = %s\nbackground_style  = %s\n", SEL_NAMES[t->sel % 4],
+            BAR_NAMES[t->bar_style % 4], BG_NAMES[t->bg_style % 5]);
+    fprintf(f, "\n# Couleurs\n");
+    for (size_t c = 0; c < sizeof(COLOR_KEYS) / sizeof(COLOR_KEYS[0]); c++)
+        hexcol(f, COLOR_KEYS[c].key, *(const u32 *)((const u8 *)t + COLOR_KEYS[c].off), NULL);
+    fclose(f);
+    ui_themes_scan();
+    return true;
+}
+
+static int cmp_names(const void *a, const void *b) { return strcasecmp((const char *)a, (const char *)b); }
+
+void ui_themes_scan(void)
+{
+    s_ncustom = 0;
+    DIR *d = opendir(UI_THEME_DIR);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) && s_ncustom < MAX_CUSTOM) {
+        size_t l = strlen(e->d_name);
+        if (l < 5 || l - 4 >= sizeof(s_custom[0]) || strcasecmp(e->d_name + l - 4, ".ini")) continue;
+        snprintf(s_custom[s_ncustom], sizeof(s_custom[0]), "%.*s", (int)(l - 4), e->d_name);
+        s_ncustom++;
+    }
+    closedir(d);
+    qsort(s_custom, (size_t)s_ncustom, sizeof(s_custom[0]), cmp_names);
+}
+
+const char *ui_theme_font(void) { return s_theme_font; }
+
+/* ------------------------------------------------------------------ */
+/* Polices : système, intégrées (romfs:/polices) et celles de sdmc:/3ds/reddit3ds/polices (.bcfnt)     */
+
+#define MAX_FONTS 20
+static struct { char key[48], name[48], path[128]; } s_fonts[MAX_FONTS];
+static int s_nfonts;
+static char s_font_key[48] = "system";
+
+void ui_fonts_scan(void)
+{
+    static const struct { const char *key, *name, *file; } BUILTIN[] = {
+        { "atkinson", "Atkinson Hyperlegible", "romfs:/polices/atkinson.bcfnt" },
+        { "dys", "Dys (dyslexie)", "romfs:/polices/dys.bcfnt" },
+        { "pixel", "Pixel (rétro)", "romfs:/polices/pixel.bcfnt" },
+    };
+    s_nfonts = 0;
+    snprintf(s_fonts[0].key, sizeof(s_fonts[0].key), "system");
+    snprintf(s_fonts[0].name, sizeof(s_fonts[0].name), "Système");
+    s_fonts[0].path[0] = '\0';
+    s_nfonts = 1;
+    for (size_t i = 0; i < sizeof(BUILTIN) / sizeof(BUILTIN[0]); i++) {
+        FILE *f = fopen(BUILTIN[i].file, "rb");
+        if (!f) continue;
+        fclose(f);
+        snprintf(s_fonts[s_nfonts].key, sizeof(s_fonts[0].key), "%s", BUILTIN[i].key);
+        snprintf(s_fonts[s_nfonts].name, sizeof(s_fonts[0].name), "%s", BUILTIN[i].name);
+        snprintf(s_fonts[s_nfonts].path, sizeof(s_fonts[0].path), "%s", BUILTIN[i].file);
+        s_nfonts++;
+    }
+    DIR *d = opendir(UI_FONT_DIR);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) && s_nfonts < MAX_FONTS) {
+        size_t l = strlen(e->d_name);
+        if (l < 7 || l >= 40 || strcasecmp(e->d_name + l - 6, ".bcfnt")) continue;
+        snprintf(s_fonts[s_nfonts].key, sizeof(s_fonts[0].key), "%.39s", e->d_name);
+        snprintf(s_fonts[s_nfonts].name, sizeof(s_fonts[0].name), "%.*s", (int)(l - 6), e->d_name);
+        snprintf(s_fonts[s_nfonts].path, sizeof(s_fonts[0].path), UI_FONT_DIR "/%.39s", e->d_name);
+        s_nfonts++;
+    }
+    closedir(d);
+}
+
+int ui_font_count(void) { return s_nfonts; }
+const char *ui_font_key(int i) { return (i >= 0 && i < s_nfonts) ? s_fonts[i].key : "system"; }
+const char *ui_font_name(int i) { return (i >= 0 && i < s_nfonts) ? s_fonts[i].name : "?"; }
+
+int ui_font_find(const char *key)
+{
+    for (int i = 0; i < s_nfonts; i++)
+        if (!strcasecmp(s_fonts[i].key, key)) return i;
+    return -1;
+}
+
+static void measure_ascii(void)
+{
+    for (u32 c = 0; c < 128; c++)
+        s_ascii_adv[c] = (c < 32) ? 0.0f : glyph_adv_raw(c);
+}
+
+bool ui_set_font(const char *key)
+{
+    int i = key && *key ? ui_font_find(key) : 0;
+    if (i < 0) i = 0;
+    if (!strcmp(s_font_key, s_fonts[i].key) && (i == 0) == (s_font == NULL)) return true;
+    if (s_font) { C2D_FontFree(s_font); s_font = NULL; }
+    s_font_k = 1.0f;
+    s_font_dy = 0;
+    s_font_alter = -1;
+    snprintf(s_font_key, sizeof(s_font_key), "%.47s", s_fonts[i].key);
+    bool ok = true;
+    if (s_fonts[i].path[0]) {
+        s_font = C2D_FontLoad(s_fonts[i].path);
+        if (s_font) {
+            FINF_s *sys = C2D_FontGetInfo(NULL), *fi = C2D_FontGetInfo(s_font);
+            if (fi && sys && fi->lineFeed) {
+                s_font_k = (float)sys->lineFeed / fi->lineFeed; /* même hauteur de ligne que la police système */
+                s_font_dy = sys->ascent - fi->ascent * s_font_k; /* lignes de base alignées */
+                s_font_alter = fi->alterCharIndex;
+            }
+        } else {
+            ok = false;
+            snprintf(s_font_key, sizeof(s_font_key), "system");
+        }
+    }
+    measure_ascii();
+    return ok;
 }
 
 const char *ui_theme_key(int t)
@@ -816,6 +1198,7 @@ void ui_screen_begin(C3D_RenderTarget *t, float w)
 {
     C2D_TargetClear(t, COL_BG);
     C2D_SceneBegin(t);
+    ui_layer(s_bg_depth); /* motif du fond en retrait */
     u32 c = g_th.pattern;
     switch (g_th.bg_style) {
     case BG_STRIPES: /* rayures horizontales du menu HOME */
@@ -838,10 +1221,13 @@ void ui_screen_begin(C3D_RenderTarget *t, float w)
     default:
         break;
     }
+    ui_layer(0);
 }
 
 void ui_card(float x, float y, float w, float h, float r, bool sel)
 {
+    /* l'élément sélectionné (carte ET texte dessiné ensuite) sort de l'écran ; remis à 0 par la carte suivante */
+    ui_layer(sel ? s_sel_depth : 0);
     switch (g_th.sel) {
     case SEL_GLOW: /* 3DS : ombre douce, contour fin, halo autour de la sélection */
         if (g_th.shadow) rrect_raw(x + 1, y + g_th.shadow, w, h, r * g_th.radius, C2D_Color32(0, 0, 0, 0x28));
@@ -859,7 +1245,7 @@ void ui_card(float x, float y, float w, float h, float r, bool sel)
         float b = g_th.border_w ? g_th.border_w : 1;
         C2D_DrawRectSolid(x, y, 0.5f, w, h, sel ? COL_ACCENT : g_th.border);
         C2D_DrawRectSolid(x + b, y + b, 0.5f, w - 2 * b, h - 2 * b, sel ? COL_CARD_HI : COL_CARD);
-        if (sel && (g_ui_frame / 20) % 2 == 0) {
+        if (sel && (s_reduce_motion || (g_ui_frame / 20) % 2 == 0)) {
             const float L = 8, T = 2;
             float xs[2] = { x - 3, x + w + 3 - T }, ys[2] = { y - 3, y + h + 3 - T };
             for (int i = 0; i < 2; i++)
@@ -943,4 +1329,155 @@ static const char *swap_glyphs(const char *s, char *tmp, size_t n)
         i += 2;
     }
     return tmp;
+}
+
+/* ------------------------------------------------------------------ */
+/* Accessibilité                                                      */
+
+bool ui_reduce_motion(void) { return s_reduce_motion; }
+
+static float lum(u32 c) /* luminance approchée 0..1 (encodage ABGR de citro2d) */
+{
+    return (0.2126f * (c & 0xFF) + 0.7152f * ((c >> 8) & 0xFF) + 0.0722f * ((c >> 16) & 0xFF)) / 255.0f;
+}
+
+static u32 gray_of(u32 c)
+{
+    u32 g = (u32)(lum(c) * 255.0f + 0.5f);
+    return (c & 0xFF000000u) | g | (g << 8) | (g << 16);
+}
+
+static u32 mix(u32 a, u32 b, float k) /* a + (b - a) * k, alpha de a */
+{
+    u32 o = a & 0xFF000000u;
+    for (int s = 0; s < 24; s += 8) {
+        float va = (float)((a >> s) & 0xFF), vb = (float)((b >> s) & 0xFF);
+        o |= (u32)(va + (vb - va) * k + 0.5f) << s;
+    }
+    return o;
+}
+
+/* Palette Okabe-Ito (lisible par les daltoniens), version foncée pour fond clair / claire pour fond sombre */
+#define OI(r, g, b) RGB(r, g, b)
+
+/*
+ * Correction « daltonize » (Fidaner et al.) : on simule la vision du daltonien (matrice S), on prend ce qu'il
+ * perd (couleur - simulation) et on le reporte sur les canaux qu'il distingue (matrice E). Le tout est linéaire :
+ * M = I + E (I - S), une seule matrice 3x3 par mode (entiers ×1024). Les gris ne bougent pas (S les conserve).
+ */
+static volatile int s_cvd; /* lu aussi par le thread de décodage des images */
+static int s_cvd_m[9];
+
+static void cvd_setup(int cvd)
+{
+    static const float SIM[3][9] = {
+        { 0.56667f, 0.43333f, 0, 0.55833f, 0.44167f, 0, 0, 0.24167f, 0.75833f }, /* protanopie */
+        { 0.625f, 0.375f, 0, 0.7f, 0.3f, 0, 0, 0.3f, 0.7f },                     /* deutéranopie */
+        { 0.95f, 0.05f, 0, 0, 0.43333f, 0.56667f, 0, 0.475f, 0.525f },           /* tritanopie */
+    };
+    static const float SHIFT_RG[9] = { 0, 0, 0, 0.7f, 1, 0, 0.7f, 0, 1 }; /* rouge/vert perdus -> bleu */
+    static const float SHIFT_B[9] = { 1, 0, 0.7f, 0, 1, 0.7f, 0, 0, 0 };  /* bleu/jaune perdus -> rouge, vert */
+    s_cvd = cvd;
+    if (cvd < CVD_PROTAN || cvd > CVD_TRITAN) return;
+    const float *s = SIM[cvd - CVD_PROTAN], *e = cvd == CVD_TRITAN ? SHIFT_B : SHIFT_RG;
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) {
+            float v = i == j ? 1.0f : 0.0f;
+            for (int k = 0; k < 3; k++) v += e[i * 3 + k] * ((k == j ? 1.0f : 0.0f) - s[k * 3 + j]);
+            s_cvd_m[i * 3 + j] = (int)lroundf(v * 1024.0f);
+        }
+}
+
+bool ui_cvd_active(void)
+{
+    return s_cvd != CVD_NONE;
+}
+
+void ui_cvd_pixel(u8 *r, u8 *g, u8 *b)
+{
+    int c = s_cvd;
+    if (c == CVD_NONE) return;
+    int R = *r, G = *g, B = *b;
+    if (c == CVD_GRAY) {
+        int y = (R * 77 + G * 150 + B * 29) >> 8;
+        *r = *g = *b = (u8)y;
+        return;
+    }
+    const int *m = s_cvd_m;
+    int o[3];
+    for (int i = 0; i < 3; i++) {
+        int v = (m[i * 3] * R + m[i * 3 + 1] * G + m[i * 3 + 2] * B) >> 10;
+        o[i] = v < 0 ? 0 : v > 255 ? 255 : v;
+    }
+    *r = (u8)o[0]; *g = (u8)o[1]; *b = (u8)o[2];
+}
+
+static u32 cvd_color(u32 c)
+{
+    u8 r = c & 0xFF, g = (c >> 8) & 0xFF, b = (c >> 16) & 0xFF;
+    ui_cvd_pixel(&r, &g, &b);
+    return (c & 0xFF000000u) | r | (u32)g << 8 | (u32)b << 16;
+}
+
+void ui_apply_a11y(int cvd, bool high_contrast, bool reduce_motion)
+{
+    s_reduce_motion = reduce_motion;
+    cvd_setup(cvd);
+    bool dark = lum(g_th.bg) < 0.5f;
+    if (cvd >= CVD_PROTAN && cvd <= CVD_TRITAN) { /* toute la palette du thème corrigée */
+        u32 *f[] = { &g_th.bg, &g_th.bar, &g_th.card, &g_th.card_hi, &g_th.line, &g_th.text, &g_th.strong,
+                     &g_th.dim, &g_th.accent, &g_th.accent2, &g_th.link, &g_th.toast, &g_th.pattern, &g_th.onacc,
+                     &g_th.border, &g_th.bar2, &g_th.bg2 };
+        for (size_t i = 0; i < sizeof(f) / sizeof(f[0]); i++) *f[i] = cvd_color(*f[i]);
+    }
+    switch (cvd) {
+    case CVD_PROTAN:
+    case CVD_DEUTAN: /* rouge / vert confondus : vert -> bleu, rouge -> orange vermillon */
+        g_th.green = dark ? OI(0x56, 0xB4, 0xE9) : OI(0x00, 0x72, 0xB2);
+        g_th.red = dark ? OI(0xE6, 0x9F, 0x00) : OI(0xD5, 0x5E, 0x00);
+        g_th.yellow = dark ? OI(0xF0, 0xE4, 0x42) : OI(0x8A, 0x64, 0x00);
+        break;
+    case CVD_TRITAN: /* bleu / jaune confondus : liens -> pourpre, jaune -> vermillon, vert -> vert bleuté */
+        g_th.link = dark ? OI(0xE8, 0x9C, 0xC8) : OI(0xA8, 0x3A, 0x7C);
+        g_th.yellow = dark ? OI(0xFF, 0x8C, 0x40) : OI(0xD5, 0x5E, 0x00);
+        g_th.green = dark ? OI(0x3C, 0xC8, 0x9C) : OI(0x00, 0x7A, 0x58);
+        break;
+    case CVD_GRAY: { /* niveaux de gris : seules les formes et les textes distinguent les états */
+        u32 *f[] = { &g_th.bg, &g_th.bar, &g_th.card, &g_th.card_hi, &g_th.line, &g_th.text, &g_th.strong,
+                     &g_th.dim, &g_th.accent, &g_th.accent2, &g_th.link, &g_th.green, &g_th.red, &g_th.yellow,
+                     &g_th.toast, &g_th.pattern, &g_th.onacc, &g_th.border, &g_th.bar2, &g_th.bg2 };
+        for (size_t i = 0; i < sizeof(f) / sizeof(f[0]); i++) *f[i] = gray_of(*f[i]);
+        break;
+    }
+    default:
+        break;
+    }
+    if (high_contrast) { /* textes secondaires = texte, contours marqués, sélection bien distincte */
+        g_th.dim = g_th.text;
+        g_th.line = mix(g_th.line, g_th.text, 0.6f);
+        g_th.border = mix(g_th.border, g_th.text, 0.7f);
+        if (g_th.border_w < 1) g_th.border_w = 1;
+        g_th.card_hi = mix(g_th.card_hi, g_th.accent, 0.25f);
+        g_th.pattern = 0;
+        if (g_th.bg_style != BG_AERO) g_th.bg_style = BG_PLAIN;
+    }
+}
+
+/* Couleurs des fils de commentaires (par profondeur) */
+u32 ui_depth_color(int depth, int cvd)
+{
+    static const u32 STD[6] = { 0, 0, 0, 0, RGB(0xC5, 0x7B, 0xFF), 0 };
+    static const u32 SAFE[6] = { OI(0xE6, 0x9F, 0x00), OI(0x56, 0xB4, 0xE9), OI(0x00, 0x9E, 0x73),
+                                 OI(0xF0, 0xE4, 0x42), OI(0xCC, 0x79, 0xA7), OI(0xD5, 0x5E, 0x00) };
+    int k = (depth - 1) % 6;
+    if (k < 0) k = 0;
+    if (cvd != CVD_NONE && cvd != CVD_GRAY) return SAFE[k];
+    switch (k) {
+    case 0:  return COL_ACCENT;
+    case 1:  return COL_LINK;
+    case 2:  return COL_GREEN;
+    case 3:  return COL_YELLOW;
+    case 4:  return cvd == CVD_GRAY ? gray_of(STD[4]) : STD[4];
+    default: return COL_RED;
+    }
 }

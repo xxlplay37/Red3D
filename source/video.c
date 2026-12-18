@@ -83,7 +83,7 @@ static Thread make_thread(ThreadFunc fn, void *arg, size_t stack, s32 prio, int 
 /* Tampon de téléchargement en flux                                   */
 
 typedef struct {
-    char url[300];
+    char url[600];
     NetConn *conn;
     Thread thread;
     LightLock lock;
@@ -122,6 +122,10 @@ static Thread s_vthread, s_athread;
 static NetConn *s_mconn;
 static bool s_new3ds;
 static bool s_preload;
+/* mode « clip » : GIF ou MP4 court d'un commentaire, lu en boucle, sans son, depuis une URL directe */
+static bool s_clip, s_loop;
+static char s_clip_url[600];
+static char s_clip_fmt[8];   /* démuxeur FFmpeg : "mov" (MP4) ou "gif" */
 
 /* file d'images */
 static u16 *s_vq[VQ];
@@ -513,7 +517,7 @@ static bool track_open(Track *t, Source *src, enum AVMediaType type)
     if (!t->fmt) goto fail;
     t->fmt->pb = t->avio;
     t->fmt->flags |= AVFMT_FLAG_CUSTOM_IO;
-    const AVInputFormat *ifmt = av_find_input_format("mov");
+    const AVInputFormat *ifmt = av_find_input_format(s_clip && type == AVMEDIA_TYPE_VIDEO ? s_clip_fmt : "mov");
     if (!ifmt) vlog("demuxer mov absent de FFmpeg");
     int rc = avformat_open_input(&t->fmt, NULL, ifmt, NULL);
     if (rc < 0) {
@@ -596,6 +600,16 @@ static void convert_frame(const AVFrame *f, u16 *dst)
     static int xmap[512];
     int sw = f->width, sh = f->height;
     for (int x = 0; x < s_dw; x++) xmap[x] = x * sw / s_dw;
+    if (f->format == AV_PIX_FMT_RGB32 || f->format == AV_PIX_FMT_BGRA) { /* GIF : octets B, G, R, A */
+        for (int y = 0; y < s_dh; y++) {
+            const u8 *row = f->data[0] + (y * sh / s_dh) * f->linesize[0];
+            for (int x = 0; x < s_dw; x++) {
+                const u8 *p = row + xmap[x] * 4;
+                dst[tile_index(x, y, s_tw)] = (u16)(((p[2] >> 3) << 11) | ((p[1] >> 2) << 5) | (p[0] >> 3));
+            }
+        }
+        return;
+    }
     for (int y = 0; y < s_dh; y++) {
         int sy = y * sh / s_dh;
         const u8 *Y = f->data[0] + sy * f->linesize[0];
@@ -659,8 +673,9 @@ static void push_frame(Track *t, int gen, double skip_until)
         return;
     }
     t->dec->skip_frame = AVDISCARD_DEFAULT;
-    if ((f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P) ||
-        !f->data[0] || !f->data[1] || !f->data[2] || f->width <= 0 || f->height <= 0) {
+    bool rgb = f->format == AV_PIX_FMT_RGB32 || f->format == AV_PIX_FMT_BGRA;
+    if ((f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P && !rgb) || !f->data[0] ||
+        (!rgb && (!f->data[1] || !f->data[2])) || f->width <= 0 || f->height <= 0) {
         if (s_status != VS_ERROR) {
             snprintf(s_error, sizeof(s_error), "Format vidéo non géré (pix_fmt %d)", f->format);
             vlog("%s", s_error);
@@ -694,14 +709,19 @@ static void audio_thread(void *arg);
 static void video_thread(void *arg)
 {
     (void)arg;
-    char vurl[300], aurl[300];
+    char vurl[600], aurl[600];
     Track t;
     memset(&t, 0, sizeof(t));
     const bool pre = s_preload;
     bool a_started = false;
 
     vlog("video_thread demarre (%s)", pre ? "prechargement" : "direct");
-    if (!choose_streams(vurl, aurl, sizeof(vurl))) goto fail;
+    if (s_clip) { /* URL directe, pas de playlist ni de son */
+        snprintf(vurl, sizeof(vurl), "%s", s_clip_url);
+        aurl[0] = '\0';
+    } else if (!choose_streams(vurl, aurl, sizeof(vurl))) {
+        goto fail;
+    }
     vlog("playlist ok : qualite %dp, son %s, duree %.1f s", s_quality, aurl[0] ? "oui" : "non", s_duration);
 
     /* La connexion qui a servi à lire la playlist (même hôte v.redd.it) sert au flux vidéo :
@@ -1012,7 +1032,29 @@ static bool audio_playing_or_queued(void)
 /* ------------------------------------------------------------------ */
 /* API                                                                */
 
+static bool video_open_inner(const char *video_id, int max_p, bool preload);
+
 bool video_open(const char *video_id, int max_p, bool preload)
+{
+    video_close();
+    s_clip = s_loop = false;
+    return video_open_inner(video_id, max_p, preload);
+}
+
+bool video_open_clip(const char *url, bool gif)
+{
+    if (!url || !*url) return false;
+    char u[600];
+    snprintf(u, sizeof(u), "%s", url); /* url peut être s_clip_url (video_restart) */
+    video_close();
+    s_clip = s_loop = true;
+    snprintf(s_clip_url, sizeof(s_clip_url), "%s", u);
+    snprintf(s_clip_fmt, sizeof(s_clip_fmt), "%s", gif ? "gif" : "mov");
+    /* préchargé : fichier léger, et la boucle relit la carte SD au lieu de retélécharger */
+    return video_open_inner("clip", 240, true);
+}
+
+static bool video_open_inner(const char *video_id, int max_p, bool preload)
 {
     video_close();
     if (!video_id || !*video_id) return false;
@@ -1196,6 +1238,7 @@ void video_frame(void)
     if (s_status == VS_PLAYING && s_vdone && s_vq_n == 0 &&
         (s_audio_state != 1 || (s_adone && !audio_playing_or_queued())))
         s_status = VS_ENDED;
+    if (s_loop && s_status == VS_ENDED && video_can_seek()) video_seek(0); /* clip : en boucle */
 }
 
 const C2D_Image *video_image(void)
@@ -1298,6 +1341,13 @@ void video_seek_by(float delta)
 
 void video_restart(void)
 {
+    if (s_clip) {
+        char url[600], fmt[8];
+        snprintf(url, sizeof(url), "%s", s_clip_url);
+        snprintf(fmt, sizeof(fmt), "%s", s_clip_fmt);
+        video_open_clip(url, !strcmp(fmt, "gif"));
+        return;
+    }
     char id[32];
     snprintf(id, sizeof(id), "%s", s_id);
     video_open(id, s_maxp, s_preload);
@@ -1322,3 +1372,6 @@ void video_exit(void)
 
 bool video_seeking(void) { return s_seeking; }
 bool video_seek_paused(void) { return s_seeking && s_seek_paused; }
+
+bool video_is_clip(void) { return s_clip && s_status != VS_IDLE; }
+const char *video_clip_url(void) { return s_clip ? s_clip_url : ""; }

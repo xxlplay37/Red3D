@@ -150,7 +150,7 @@ bool reddit_using_oauth(void)
 static void post_free(Post *p)
 {
     free(p->title); free(p->author); free(p->sub); free(p->selftext);
-    free(p->url); free(p->domain); free(p->flair); free(p->thumb); free(p->image);
+    free(p->url); free(p->domain); free(p->flair); free(p->thumb); free(p->image); free(p->links);
 }
 
 void feed_clear(Feed *f)
@@ -255,9 +255,12 @@ static bool is_direct_image(const char *url)
 
 void comments_clear(Comments *c)
 {
+    if (c->post) { post_free(c->post); free(c->post); }
     for (int i = 0; i < c->n; i++) {
         free(c->items[i].author);
         free(c->items[i].body);
+        free(c->items[i].media);
+        free(c->items[i].link);
     }
     free(c->items);
     memset(c, 0, sizeof(*c));
@@ -296,10 +299,10 @@ static Comment *comments_push(Comments *c)
     return p;
 }
 
-static void add_more(Comments *out, int depth, int count)
+static Comment *add_more(Comments *out, int depth, int count)
 {
     Comment *cm = comments_push(out);
-    if (!cm) return;
+    if (!cm) return NULL;
     char txt[64];
     if (count > 0)
         snprintf(txt, sizeof(txt), TR("+ %d réponse%s non chargée%s", "+ %d more repl%s not loaded%s"),
@@ -310,9 +313,12 @@ static void add_more(Comments *out, int depth, int count)
     cm->body   = xstrdup(txt);
     cm->depth  = depth;
     cm->more   = true;
+    return cm;
 }
 
 /* Remplit un Post depuis un objet JSON au format Reddit (API officielle / Arctic Shift). */
+static char *collect_links_md(const char *s, int max);
+
 static void fill_post_json(Post *p, const JVal *d)
 {
     snprintf(p->id, sizeof(p->id), "%s", json_str(d, "id", ""));
@@ -320,6 +326,7 @@ static void fill_post_json(Post *p, const JVal *d)
     p->author    = xstrdup(json_str(d, "author", "[supprimé]"));
     p->sub       = xstrdup(json_str(d, "subreddit", ""));
     p->selftext  = xstrdup(json_str(d, "selftext", ""));
+    p->links     = collect_links_md(p->selftext, 8);
     p->url       = xstrdup(json_str(d, "url", ""));
     p->domain    = xstrdup(json_str(d, "domain", ""));
     p->flair     = xstrdup(json_str(d, "link_flair_text", ""));
@@ -368,6 +375,171 @@ static void fill_post_json(Post *p, const JVal *d)
     p->image = unescape_amp(image ? image : "");
 }
 
+static char *map_media_url(const char *host, char *path);
+
+/* ------------------------------------------------------------------ */
+/* Médias et liens des commentaires                                   */
+
+/* Le chemin (sans la requête) se termine par .gif */
+static bool url_is_gif(const char *u)
+{
+    const char *q = strchr(u, '?');
+    size_t n = q ? (size_t)(q - u) : strlen(u);
+    return n > 4 && !strncasecmp(u + n - 4, ".gif", 4);
+}
+
+static void set_media(Comment *cm, char *url, int kind)
+{
+    if (!url || !*url || cm->media) { free(url); return; }
+    cm->media = url;
+    cm->media_kind = kind == CM_IMAGE && url_is_gif(url) ? CM_CLIP_GIF : kind;
+}
+
+/* Lien relatif de Redlib (/r/..., /u/...) -> lien Reddit absolu */
+static char *abs_link(const char *href)
+{
+    if (!href || !*href || href[0] == '#') return NULL;
+    if (is_http(href)) return xstrdup(href);
+    if (href[0] == '/' && href[1] != '/') {
+        char *o = malloc(strlen(href) + 32);
+        if (o) sprintf(o, "https://www.reddit.com%s", href);
+        return o;
+    }
+    return NULL;
+}
+
+/* Liens (absolus) d'un fragment HTML, séparés par \n, sans doublon ni lien vers un média déjà affiché */
+static char *collect_links_html(const char *b, const char *e, int max)
+{
+    char *out = NULL;
+    size_t len = 0;
+    int n = 0;
+    for (const char *p = b; n < max && (p = html_find(p, e, "<a ")) != NULL; p += 3) {
+        const char *te = memchr(p, '>', (size_t)(e - p));
+        if (!te) break;
+        char *href = html_copy_after(p, te, "href=\"", '"');
+        if (!href) continue;
+        char *dec = html_to_text(href, strlen(href));
+        free(href);
+        char *l = (dec && strncmp(dec, "/img/", 5) && strncmp(dec, "/preview/", 9)) ? abs_link(dec) : NULL;
+        free(dec);
+        if (!l) continue;
+        if (out && strstr(out, l)) { free(l); continue; }
+        size_t ll = strlen(l);
+        char *no = realloc(out, len + ll + 2);
+        if (!no) { free(l); break; }
+        out = no;
+        if (len) out[len++] = '\n';
+        memcpy(out + len, l, ll + 1);
+        len += ll;
+        n++;
+        free(l);
+    }
+    return out;
+}
+
+/* Liens http(s) d'un texte (markdown de l'archive / de l'API) */
+static char *collect_links_md(const char *s, int max)
+{
+    char *out = NULL;
+    size_t len = 0;
+    int n = 0;
+    for (const char *p = s; p && *p && n < max; p++) {
+        if (strncmp(p, "https://", 8) && strncmp(p, "http://", 7)) continue;
+        size_t k = 0;
+        while (p[k] && !isspace((unsigned char)p[k]) && p[k] != ')' && p[k] != ']' && p[k] != '"') k++;
+        char *no = realloc(out, len + k + 2);
+        if (!no) break;
+        out = no;
+        if (len) out[len++] = '\n';
+        memcpy(out + len, p, k);
+        len += k;
+        out[len] = '\0';
+        n++;
+        p += k - 1;
+    }
+    return out;
+}
+
+/* Corps HTML d'un commentaire Redlib : premier média (<video> Giphy, sinon <img>) et premier lien */
+static void comment_media_html(const char *host, const char *b, const char *e, Comment *cm)
+{
+    const char *v = html_find(b, e, "<video");
+    if (v) set_media(cm, map_media_url(host, html_copy_after(v, e, "src=\"", '"')), CM_CLIP_MP4);
+    for (const char *p = b; !cm->media && (p = html_find(p, e, "<img")) != NULL; p += 4) {
+        const char *te = memchr(p, '>', (size_t)(e - p));
+        if (!te) break;
+        char *src = html_copy_after(p, te, "src=\"", '"');
+        /* émojis, avatars et récompenses : trop petits pour être des médias */
+        if (src && (strstr(src, "emote") || strstr(src, "snoovatar") || strstr(src, "redditstatic"))) {
+            free(src);
+            continue;
+        }
+        set_media(cm, map_media_url(host, src), CM_IMAGE);
+    }
+    for (const char *p = b; !cm->link && (p = html_find(p, e, "<a ")) != NULL; p += 3) {
+        const char *te = memchr(p, '>', (size_t)(e - p));
+        if (!te) break;
+        char *href = html_copy_after(p, te, "href=\"", '"');
+        if (!href) continue;
+        char *dec = html_to_text(href, strlen(href));
+        free(href);
+        /* liens vers le média lui-même (déjà affiché) ignorés */
+        if (dec && strncmp(dec, "/img/", 5) && strncmp(dec, "/preview/", 9) && !strstr(dec, "giphy.com"))
+            cm->link = abs_link(dec);
+        free(dec);
+    }
+}
+
+/* Corps markdown (archive / API) : ![gif](giphy|ID), ![img](id) + media_metadata, premier lien http.
+ * Les balises d'image sont retirées du texte affiché. */
+static void comment_media_md(const JVal *d, Comment *cm)
+{
+    char *body = cm->body;
+    if (!body) return;
+    JVal *meta = json_get(d, "media_metadata");
+    char *o = body;
+    for (const char *p = body; *p;) {
+        if (p[0] == '!' && p[1] == '[') {
+            const char *cl = strstr(p, "](");
+            const char *pe = cl ? strchr(cl + 2, ')') : NULL;
+            if (cl && pe && cl - p < 40) {
+                char ref[128];
+                size_t n = (size_t)(pe - cl - 2) < sizeof(ref) - 1 ? (size_t)(pe - cl - 2) : sizeof(ref) - 1;
+                memcpy(ref, cl + 2, n);
+                ref[n] = '\0';
+                if (!strncmp(ref, "giphy|", 6)) {
+                    char id[64];
+                    size_t k = 0;
+                    for (const char *q = ref + 6; *q && *q != '|' && k + 1 < sizeof(id); q++) id[k++] = *q;
+                    id[k] = '\0';
+                    char *u = malloc(112);
+                    if (u) snprintf(u, 112, "https://media.giphy.com/media/%s/giphy.mp4", id);
+                    set_media(cm, u, CM_CLIP_MP4);
+                } else if (meta) {
+                    JVal *s = json_get(json_get(meta, ref), "s");
+                    const char *mp4 = json_str(s, "mp4", NULL), *img = json_str(s, "u", NULL);
+                    if (mp4) set_media(cm, unescape_amp(mp4), CM_CLIP_MP4);
+                    else if (img) set_media(cm, unescape_amp(img), CM_IMAGE);
+                } else if (is_http(ref)) {
+                    set_media(cm, xstrdup(ref), CM_IMAGE);
+                }
+                p = pe + 1;
+                continue;
+            }
+        }
+        if (!cm->link && (!strncmp(p, "https://", 8) || !strncmp(p, "http://", 7))) {
+            size_t k = 0;
+            while (p[k] && !isspace((unsigned char)p[k]) && p[k] != ')' && p[k] != ']' && p[k] != '"') k++;
+            char *l = malloc(k + 1);
+            if (l) { memcpy(l, p, k); l[k] = '\0'; }
+            cm->link = l;
+        }
+        *o++ = *p++;
+    }
+    *o = '\0';
+}
+
 static void walk_comments(const JVal *children, int depth, const char *op, Comments *out)
 {
     if (!children || children->type != J_ARR) return;
@@ -380,6 +552,7 @@ static void walk_comments(const JVal *children, int depth, const char *op, Comme
             const char *author = json_str(d, "author", "[supprimé]");
             cm->author = xstrdup(author);
             cm->body   = xstrdup(json_str(d, "body", ""));
+            comment_media_md(d, cm);
             cm->score  = (int)json_num(d, "score", 0);
             cm->depth  = depth;
             cm->op     = op && *op && !strcmp(author, op);
@@ -656,9 +829,11 @@ static bool redlib_parse_post(const char *b, const char *e, const char *host, Po
     p->image = map_media_url(host, image);
     if (!p->thumb) p->thumb = xstrdup("");
     if (!p->image) p->image = xstrdup("");
+    if (!p->thumb || !p->image) return false; /* mémoire épuisée */
     if (!p->image[0] && p->thumb[0]) {
         free(p->image);
         p->image = xstrdup(p->thumb);
+        if (!p->image) return false;
     }
     if (!url && !p->is_video && is_direct_image(p->image)) url = xstrdup(p->image);
 
@@ -667,6 +842,7 @@ static bool redlib_parse_post(const char *b, const char *e, const char *host, Po
     const char *mds = body ? html_find(body, e, "<div class=\"md\">") : NULL;
     const char *mde = mds ? html_find(mds, e, "<!-- SC_ON -->") : NULL;
     p->selftext = (mds && mde) ? text_between(mds, mde) : NULL;
+    if (mds && mde) p->links = collect_links_html(mds, mde, 8);
 
     p->is_self = (url == NULL && !p->image[0] && !p->is_gallery);
     p->url = url;
@@ -695,12 +871,61 @@ static void redlib_page_error(const char *html, char *err, size_t errlen)
     }
 }
 
+/*
+ * Curseur de la page suivante. On ne prend QUE le lien relatif « ?...&after=t3_X » du <footer> (lien NEXT) :
+ * sur certaines instances (utilibre, hbubli), les posts vidéo contiennent des liens de réglage HLS
+ * « redirect=...%26after=t3_<curseur ACTUEL> » qui faisaient recharger la même page à l'infini.
+ */
+static char *redlib_next_cursor(const char *posts, const char *end)
+{
+    const char *foot = html_find(posts, end, "<footer");
+    for (const char *p = foot ? foot : posts; (p = html_find(p, end, "after=")) != NULL; p += 6) {
+        if (p > posts && (p[-1] != '&' && p[-1] != '?')) continue; /* « %26after= » (lien HLS) : ignoré */
+        const char *q = p;
+        while (q > posts && *q != '"' && p - q < 900) q--;
+        if (*q != '"' || q[1] != '?') continue; /* pas un lien relatif "?..." : ignoré */
+        const char *v = p + 6;
+        size_t n = 0;
+        while (v + n < end && v[n] != '&' && v[n] != '"' && v[n] != '#' && n < 500) n++;
+        if (n == 0 || n >= 500) continue;
+        char *out = malloc(n + 1);
+        if (out) { memcpy(out, v, n); out[n] = '\0'; }
+        return out;
+    }
+    return NULL;
+}
+
+/* Cible spéciale d'un fil : « user:NOM » (posts d'un utilisateur) ou « search:tri|période|sub|requête » */
+static void redlib_feed_url(char *url, size_t n, const char *host, const char *sub, const char *sort, const char *after)
+{
+    char aft[560] = "";
+    if (after[0]) snprintf(aft, sizeof(aft), "&after=%s", after);
+    if (!strncmp(sub, "user:", 5)) {
+        snprintf(url, n, "https://%s/user/%s/submitted?sort=%s%s", host, sub + 5, sort, aft);
+    } else if (!strncmp(sub, "search:", 7)) {
+        char srt[16] = "relevance", t[8] = "all", rs[64] = "", q[160] = "", enc[480];
+        const char *f = sub + 7;
+        const char *b1 = strchr(f, '|'), *b2 = b1 ? strchr(b1 + 1, '|') : NULL, *b3 = b2 ? strchr(b2 + 1, '|') : NULL;
+        if (b1 && b2 && b3) {
+            snprintf(srt, sizeof(srt), "%.*s", (int)(b1 - f), f);
+            snprintf(t, sizeof(t), "%.*s", (int)(b2 - b1 - 1), b1 + 1);
+            snprintf(rs, sizeof(rs), "%.*s", (int)(b3 - b2 - 1), b2 + 1);
+            snprintf(q, sizeof(q), "%s", b3 + 1);
+        }
+        url_encode(q, enc, sizeof(enc));
+        snprintf(url, n, "https://%s%s%s/search?q=%s&type=link&sort=%s&t=%s%s%s", host, rs[0] ? "/r/" : "", rs, enc,
+                 srt, t, rs[0] ? "&restrict_sr=on" : "", aft);
+    } else {
+        snprintf(url, n, "https://%s/r/%s/%s?t=%s%s", host, *sub ? sub : "popular", sort,
+                 !strcmp(sort, "top") ? "day" : "", aft);
+    }
+}
+
 static int redlib_feed_from(const char *host, const char *sub, const char *sort, const char *after,
                             Feed *feed, char *err, size_t errlen)
 {
-    char url[384];
-    snprintf(url, sizeof(url), "https://%s/r/%s/%s?t=%s%s%s", host, *sub ? sub : "popular", sort,
-             !strcmp(sort, "top") ? "day" : "", after[0] ? "&after=" : "", after);
+    char url[1100];
+    redlib_feed_url(url, sizeof(url), host, sub, sort, after);
 
     Buf b;
     long code = 0;
@@ -708,6 +933,7 @@ static int redlib_feed_from(const char *host, const char *sub, const char *sort,
 
     const char *html = b.data, *end = b.data + b.len;
     const char *posts = html_find(html, end, "<div id=\"posts\"");
+    if (!posts) posts = html_find(html, end, "<div class=\"search_results\""); /* page de recherche */
     if (!posts) {
         redlib_page_error(html, err, errlen);
         buf_free(&b);
@@ -725,12 +951,13 @@ static int redlib_feed_from(const char *host, const char *sub, const char *sort,
         p = next;
     }
 
-    char *aft = html_copy_after(posts, end, "after=t3_", '"');
-    if (aft) {
-        char *amp = strchr(aft, '&');
-        if (amp) *amp = '\0';
+    char *aft = redlib_next_cursor(posts, end);
+    /* curseur identique à celui demandé : la page suivante serait la même (boucle infinie) */
+    if (aft && after[0] && !strcmp(after, aft)) {
+        free(aft);
+        aft = NULL;
     }
-    snprintf(feed->after, sizeof(feed->after), "%s%s", aft ? "t3_" : "", aft ? aft : "");
+    snprintf(feed->after, sizeof(feed->after), "%s", aft ? aft : ""); /* jeton brut (t3_xxx ou jeton de recherche) */
     free(aft);
     buf_free(&b);
 
@@ -758,11 +985,22 @@ static float redlib_ratio(const char *html, const char *end)
     return (v > 0 && v <= 1) ? v : 0;
 }
 
+static int redlib_comments_path(const char *host, const char *path, Comments *out, char *err, size_t errlen);
+
 static int redlib_comments_from(const char *host, const Post *post, Comments *out,
                                 char *err, size_t errlen)
 {
+    char path[160];
+    /* sans subreddit (lien court redd.it) : Redlib sait ouvrir /comments/<id> */
+    if (post->sub && post->sub[0]) snprintf(path, sizeof(path), "/r/%s/comments/%s/", post->sub, post->id);
+    else snprintf(path, sizeof(path), "/comments/%s/", post->id);
+    return redlib_comments_path(host, path, out, err, errlen);
+}
+
+static int redlib_comments_path(const char *host, const char *path, Comments *out, char *err, size_t errlen)
+{
     char url[384];
-    snprintf(url, sizeof(url), "https://%s/r/%s/comments/%s/", host, post->sub, post->id);
+    snprintf(url, sizeof(url), "https://%s%s", host, path);
     Buf b;
     long code = 0;
     if (fetch(url, NULL, ACCEPT_HTML, &b, &code, err, errlen)) return -1;
@@ -774,8 +1012,18 @@ static int redlib_comments_from(const char *host, const Post *post, Comments *ou
         return -1;
     }
     out->ratio = redlib_ratio(html, end);
+    /* le post lui-même (complète un post ouvert depuis un lien : titre, texte, image, vidéo) */
+    const char *pd = next_post_div(html, end);
+    if (pd) {
+        const char *pe = html_find(pd + 16, end, "<div class=\"thread\"");
+        Post *full = calloc(1, sizeof(Post));
+        if (full && redlib_parse_post(pd, pe ? pe : end, host, full)) out->post = full;
+        else if (full) { post_free(full); free(full); }
+    }
 
-    static const char *T_COMMENT = "class=\"comment\" data-comment-id=";
+    /* « class="comment" data-comment-id=... » ou « id="..." class="comment" » (utilibre) : le guillemet fermant
+     * exclut comment_body, comment_author... */
+    static const char *T_COMMENT = "class=\"comment\"";
     static const char *T_REPLIES = "<blockquote class=\"replies\">";
     static const char *T_CLOSE   = "</blockquote>";
     static const char *T_MORE    = "class=\"deeper_replies\"";
@@ -816,7 +1064,14 @@ static int redlib_comments_from(const char *host, const Post *post, Comments *ou
                 const char *par = html_find(gt, ae, "(");
                 if (par) count = atoi(par + 1);
             }
-            add_more(out, depth, count);
+            Comment *mc = add_more(out, depth, count);
+            /* lien du fil (Redlib : /r/sub/comments/post/titre/commentaire/#thread_nav) : chargé à la demande */
+            char *href = (mc && gt) ? html_copy_after(m, gt, "href=\"", '"') : NULL;
+            if (href) {
+                href[strcspn(href, "#?")] = '\0';
+                if (href[0] == '/') mc->link = href;
+                else free(href);
+            }
             p = ae ? ae + 4 : m + strlen(T_MORE);
         } else {
             /* Un commentaire : on lit ses champs puis on saute son corps (qui peut
@@ -841,6 +1096,7 @@ static int redlib_comments_from(const char *host, const Post *post, Comments *ou
 
             const char *bd = html_find(c, ce, "<div class=\"comment_body");
             const char *mds = bd ? html_find(bd, ce, "<div class=\"md\">") : NULL;
+            if (mds) comment_media_html(host, mds, ce, cm);
             cm->body = mds ? text_between(mds, ce) : xstrdup(TR("[supprimé]", "[deleted]"));
             if (!cm->body) cm->body = xstrdup("");
             cm->depth = depth;
@@ -968,11 +1224,40 @@ static int archive_multi(const char *list, const char *after, Feed *feed, char *
 static int archive_feed(const char *sub, const char *after, double last_created, Feed *feed,
                         char *err, size_t errlen)
 {
+    if (!strncmp(sub, "search:", 7)) {
+        snprintf(err, errlen, "%s", TR("La recherche de posts nécessite Redlib", "Post search needs Redlib"));
+        return -1;
+    }
+    if (!strncmp(sub, "user:", 5)) { /* posts d'un utilisateur : paramètre author de l'archive */
+        char url[384], before[48] = "";
+        if (!strncmp(after, "as:", 3)) snprintf(before, sizeof(before), "&before=%.20s", after + 3);
+        snprintf(url, sizeof(url), ARCTIC_BASE "/posts/search?author=%s&limit=25&sort=desc%s", sub + 5, before);
+        Buf b;
+        long code = 0;
+        if (fetch(url, NULL, ACCEPT_JSON, &b, &code, err, errlen)) return -1;
+        JVal *j = json_parse(b.data);
+        buf_free(&b);
+        JVal *data = json_get(j, "data");
+        double last = 0;
+        int added = 0;
+        for (JVal *c = data && data->type == J_ARR ? data->child : NULL; c; c = c->next) {
+            Post *p = feed_push(feed);
+            if (!p) break;
+            fill_post_json(p, c);
+            last = p->created;
+            added++;
+        }
+        json_free(j);
+        if (added >= 25 && last > 0) snprintf(feed->after, sizeof(feed->after), "as:%.0f", last);
+        else feed->after[0] = '\0';
+        snprintf(s_source, sizeof(s_source), "%s", TR("Archive Arctic Shift", "Archive Arctic Shift"));
+        return 0;
+    }
     if (!*sub || !strcasecmp(sub, "popular") || !strcasecmp(sub, "all"))
         return archive_multi(ARCHIVE_POPULAR, after, feed, err, errlen);
     if (strchr(sub, '+')) return archive_multi(sub, after, feed, err, errlen);
     char url[384], before[48] = "";
-    if (!strncmp(after, "as:", 3)) snprintf(before, sizeof(before), "&before=%s", after + 3);
+    if (!strncmp(after, "as:", 3)) snprintf(before, sizeof(before), "&before=%.20s", after + 3);
     else if (after[0] && last_created > 0) snprintf(before, sizeof(before), "&before=%.0f", last_created);
     snprintf(url, sizeof(url), ARCTIC_BASE "/posts/search?subreddit=%s&limit=25&sort=desc%s", sub, before);
 
@@ -1034,7 +1319,7 @@ static int archive_comments(const Post *post, Comments *out, char *err, size_t e
 int reddit_fetch_feed(const char *sub, const char *sort, const char *after, double last_created,
                       Feed *feed, char *err, size_t errlen)
 {
-    char aft[32] = "";
+    char aft[512] = "";
     if (after) snprintf(aft, sizeof(aft), "%s", after);
     if (!sub) sub = "";
 
@@ -1278,4 +1563,90 @@ int reddit_check_instances(InstStatus *out, int max, volatile int *progress)
     /* mode automatique : on commence désormais par l'instance la plus rapide */
     if (best >= 0 && s_pref < 0) s_good_instance = best;
     return n;
+}
+
+/* Post minimal (lien vers un post : r/<sub>/comments/<id>/<titre_en_slug>) ajouté à la fin du fil */
+int feed_add_stub(Feed *f, const char *sub, const char *id, const char *title)
+{
+    Post *p = feed_push(f);
+    if (!p) return -1;
+    snprintf(p->id, sizeof(p->id), "%s", id);
+    p->title = xstrdup(title && *title ? title : "(post)");
+    p->author = xstrdup("?");
+    p->sub = xstrdup(sub);
+    p->selftext = xstrdup("");
+    p->url = xstrdup("");
+    p->domain = xstrdup("");
+    p->flair = xstrdup("");
+    p->thumb = xstrdup("");
+    p->image = xstrdup("");
+    p->is_self = true;
+    p->stub = true;
+    return f->n - 1;
+}
+
+/* Fil d'un commentaire (« + N réponses non chargées » : lien Redlib du commentaire parent) */
+int reddit_fetch_thread(const char *path, Comments *out, char *err, size_t errlen)
+{
+    if (!path || path[0] != '/') {
+        snprintf(err, errlen, "%s", TR("Lien de réponses invalide", "Invalid replies link"));
+        return -1;
+    }
+    if (s_mode == MODE_ARCHIVE) {
+        snprintf(err, errlen, "%s", TR("Réponses supplémentaires : Redlib nécessaire", "More replies: Redlib needed"));
+        return -1;
+    }
+    char last_err[160] = "";
+    for (int k = 0; k < tries_count(); k++) {
+        int i = try_index(k);
+        comments_clear(out);
+        if (redlib_comments_path(s_instances[i], path, out, last_err, sizeof(last_err)) == 0) {
+            s_good_instance = i;
+            return 0;
+        }
+    }
+    comments_clear(out);
+    snprintf(err, errlen, "%s", last_err[0] ? last_err : TR("Aucune instance ne répond", "No instance responds"));
+    return -1;
+}
+
+/*
+ * Remplace c->items[idx] (« + N réponses ») par les réponses du fil chargé : le premier commentaire du fil
+ * est le parent, déjà affiché, on le saute ; les autres sont décalés sous la profondeur de l'élément remplacé.
+ * ins est vidé (ses chaînes changent de propriétaire). Renvoie le nombre de commentaires insérés.
+ */
+int comments_splice(Comments *c, int idx, Comments *ins)
+{
+    if (idx < 0 || idx >= c->n || ins->n < 2) { comments_clear(ins); return 0; }
+    int base = c->items[idx].depth - 1, add = ins->n - 1;
+    if (c->n - 1 + add > c->cap) {
+        int nc = c->n - 1 + add + 8;
+        Comment *p = realloc(c->items, (size_t)nc * sizeof(Comment));
+        if (!p) { comments_clear(ins); return 0; }
+        c->items = p;
+        c->cap = nc;
+    }
+    Comment old = c->items[idx];
+    memmove(c->items + idx + add, c->items + idx + 1, (size_t)(c->n - idx - 1) * sizeof(Comment));
+    for (int k = 0; k < add; k++) {
+        c->items[idx + k] = ins->items[k + 1];
+        int d = base + ins->items[k + 1].depth;
+        c->items[idx + k].depth = d < 0 ? 0 : d;
+    }
+    c->n += add - 1;
+    free(old.author); free(old.body); free(old.media); free(old.link);
+    /* le parent (non inséré) est libéré avec le reste */
+    free(ins->items[0].author); free(ins->items[0].body); free(ins->items[0].media); free(ins->items[0].link);
+    free(ins->items);
+    memset(ins, 0, sizeof(*ins));
+    return add;
+}
+
+/* Remplace le contenu de dst par src (src libéré) : post ouvert depuis un lien, complété par sa page */
+void post_replace(Post *dst, Post *src)
+{
+    post_free(dst);
+    *dst = *src;
+    dst->stub = false;
+    free(src);
 }
